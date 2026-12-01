@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows.Input;
 using ClassInk.Core;
+using ClassInk.Infrastructure;
 
 namespace ClassInk.App.ViewModels;
 
@@ -147,11 +148,41 @@ public sealed class NotebookViewModel : INotifyPropertyChanged
         var id = Guid.NewGuid().ToString("N") + ".png"; Notebook.Assets.Add(id, background);
         var target = newPage ? new NotebookPage { Title = "画面キャプチャ", Background = BackgroundKind.Blank } : CurrentPage!;
         var fit = CoordinateTransform.Fit(width, height, target.Width, target.Height);
-        var imported = new List<CanvasObject> { new ImageObject { AssetId = id, IsBackground = !flattened && newPage, X = fit.X, Y = fit.Y, Width = width*fit.Scale, Height = height*fit.Scale, ZIndex = target.Objects.Count } };
+        var imported = new List<CanvasObject> { new ImageObject { AssetId = id, X = fit.X, Y = fit.Y, Width = width*fit.Scale, Height = height*fit.Scale, ZIndex = target.Objects.Count } };
         if (!flattened) imported.AddRange(annotations.Select(o => CoordinateTransform.Transform(o, fit.Scale, fit.X, fit.Y)));
         for (var i=0; i<imported.Count; i++) imported[i].ZIndex = target.Objects.Count + i;
         if (newPage) { target.Objects = imported; InsertPage(target); }
         else ReplaceObjects([..target.Objects, ..imported], true);
+    }
+    public Guid[] PasteObjects(Notebook clipboard)
+    {
+        NotebookStore.Validate(clipboard);
+        if (clipboard.Pages.Count != 1) throw new InvalidOperationException("貼り付け内容が不正です。");
+        EnsureAssetCapacity(clipboard.Assets.Values.Sum(bytes => (long)bytes.Length));
+        var source = clipboard.Pages[0]; var page = CurrentPage!;
+        var scale = Math.Min(1,Math.Min(page.Width*.8/source.Width,page.Height*.8/source.Height));
+        var x = (page.Width-source.Width*scale)/2; var y = (page.Height-source.Height*scale)/2;
+        var mapping = clipboard.Assets.Keys.ToDictionary(id=>id,_=>Guid.NewGuid().ToString("N")+".png");
+        var objects = source.Objects.Select(o=>CoordinateTransform.Transform(o,scale,x,y)).ToList();
+        var order = page.Objects.Count == 0 ? 0 : page.Objects.Max(o=>o.ZIndex)+1;
+        for (var i=0;i<objects.Count;i++)
+        {
+            objects[i].ZIndex = order+i;
+            if (objects[i] is ImageObject image) { image.AssetId=mapping[image.AssetId]; image.IsBackground=false; }
+        }
+        foreach (var (id,bytes) in clipboard.Assets) Notebook.Assets.Add(mapping[id],bytes);
+        ReplaceObjects([..page.Objects,..objects],true); return objects.Select(o=>o.Id).ToArray();
+    }
+    public void CropImage(Guid id, byte[] cropped, double x, double y, double width, double height)
+    {
+        var page=CurrentPage!; var source=page.Objects.OfType<ImageObject>().SingleOrDefault(o=>o.Id==id)
+            ?? throw new InvalidOperationException("トリミングする画像を選択してください。");
+        if (!new[] {x,y,width,height}.All(double.IsFinite) || width<=0 || height<=0) throw new ArgumentException("切り取り範囲が不正です。");
+        EnsureAssetCapacity(cropped.Length);
+        var image=ModelJson.Clone(source); image.AssetId=Guid.NewGuid().ToString("N")+".png"; image.IsBackground=false;
+        image.X=x; image.Y=y; image.Width=width; image.Height=height;
+        Notebook.Assets.Add(image.AssetId,cropped);
+        ReplaceObjects(page.Objects.Select(o=>o.Id==id?image:o).ToList(),true);
     }
     private void EnsureAssetCapacity(long additional)
     {

@@ -11,7 +11,7 @@ namespace ClassInk.App.Views;
 public sealed class PresentationWindow : Window
 {
     private readonly NotebookViewModel vm;
-    private readonly NoteEditor editor = new() { WheelZoom = true, EdgeToEdge = true };
+    private readonly NoteEditor editor = new() { WheelZoom = true, EdgeToEdge = true, Tool = EditorTool.Select };
     private readonly Grid root = new();
     private readonly Grid shade = new() { Background = Brushes.Black, Visibility = Visibility.Collapsed };
     private readonly Ellipse laser = new() { Width = 16, Height = 16, Fill = Brushes.Red, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
@@ -21,7 +21,7 @@ public sealed class PresentationWindow : Window
     private bool spotOn;
     public PresentationWindow(NotebookViewModel viewModel)
     {
-        vm = viewModel; Title = "ClassInk — 投影"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; Topmost = true;
+        vm = viewModel; Title = "ClassInk — ノート全画面"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; Topmost = true;
         Content = root;
         root.Children.Add(editor); root.Children.Add(shade); root.Children.Add(effects);
         effects.Children.Add(spotlight); effects.Children.Add(laser);

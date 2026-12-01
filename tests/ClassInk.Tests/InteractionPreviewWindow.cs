@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Input;
 using ClassInk.App.Controls;
 using ClassInk.App.ViewModels;
 using ClassInk.App.Views;
@@ -23,11 +24,33 @@ internal sealed class InteractionPreviewWindow : Window
         void Button(string label, Action action) { var button = new Button { Content = label }; button.Click += (_,_)=>action(); tools.Children.Add(button); }
         Button("選択",()=>editor.Tool=EditorTool.Select); Button("文字",()=>editor.Tool=EditorTool.Text); Button("ペン",()=>editor.Tool=EditorTool.Pen);
         Button("文字56",()=>editor.ApplyTextFontSize(56)); Button("赤",()=>editor.ApplyColor("#E5484D")); Button("Undo",vm.Undo); Button("Redo",vm.Redo);
-        Button("画面注釈を確認",()=>
+        void Paste()
+        {
+            editor.Flush(); if(CanvasClipboard.Read() is not { } clip) return;
+            var ids=vm.PasteObjects(clip); editor.Tool=EditorTool.Select; editor.SelectObjects(ids);
+        }
+        Button("貼り付け Ctrl+V",Paste);
+        Button("トリミング",()=> { editor.BeginImageCrop(); status.Text="残す範囲をドラッグ → Enterで確定 / Escで取消"; editor.Focus(); });
+        Button("切取を確定",()=>editor.ApplyImageCrop());
+        editor.ImageCropRequested+=(id,region)=>
+        {
+            var image=vm.CurrentPage!.Objects.OfType<ImageObject>().Single(o=>o.Id==id);
+            var crop=CanvasRegions.CropImage(image,vm.Notebook.Assets[image.AssetId],region);
+            vm.CropImage(id,crop.Bytes,crop.Bounds.X,crop.Bounds.Y,crop.Bounds.Width,crop.Bounds.Height); editor.SelectObjects([id]);
+        };
+        Button("画面拡大を確認",()=>
         {
             editor.Flush();
             var screen = new ScreenAnnotationWindow(NoteEditor.Render(vm.CurrentPage!,vm.Notebook.Assets,96)) { WindowState=WindowState.Maximized };
-            screen.SendRequested += transfer => { vm.ImportCapture(transfer.Background,transfer.Width,transfer.Height,transfer.Annotations,transfer.NewPage,transfer.Flattened); screen.Close(); };
+            screen.SendRequested += transfer =>
+            {
+                if(transfer.Flattened && !transfer.NewPage)
+                {
+                    var ids=vm.PasteObjects(CanvasClipboard.Image(transfer.Background,transfer.Width,transfer.Height)); editor.SelectObjects(ids);
+                }
+                else vm.ImportCapture(transfer.Background,transfer.Width,transfer.Height,transfer.Annotations,transfer.NewPage,transfer.Flattened);
+                screen.Close();
+            };
             screen.Show();
         });
         Button("投影を確認",()=>
@@ -40,5 +63,6 @@ internal sealed class InteractionPreviewWindow : Window
         vm.RenderRequested += ()=>editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets);
         vm.Edited += ()=>status.Text=$"{vm.CurrentPage!.Objects.Count} オブジェクト · 直接入力 → Ctrl+Enterで確定 → ダブルクリックで再編集 → 選択枠で移動・サイズ変更";
         Loaded += (_,_)=> { editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); editor.FitPage(); };
+        PreviewKeyDown+=(_,e)=> { if(!editor.IsEditingText && Keyboard.Modifiers==ModifierKeys.Control && e.Key==Key.V) { Paste(); e.Handled=true; } };
     }
 }

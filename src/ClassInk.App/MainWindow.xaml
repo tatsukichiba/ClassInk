@@ -13,8 +13,8 @@
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
           <Button Content="新規" Click="New_Click" ToolTip="新しいB4横ノート"/><Button Content="開く" Click="Open_Click" ToolTip="Ctrl+O"/>
           <Button Content="保存" Click="Save_Click" ToolTip="Ctrl+S"/><Button Content="PDF出力" Click="Export_Click"/>
-          <Button Content="画面拡大・注釈" Click="Capture_Click" Background="#2563EB" Foreground="White" ToolTip="他のアプリの画面を全画面で拡大して書き込む · Ctrl+Alt+1"/>
-          <Button Content="ノートを投影" Click="Present_Click" ToolTip="ノートを全画面表示 · Ctrl+Alt+4"/><Button Content="設定" Click="Settings_Click"/>
+          <Button Content="画面拡大" Click="Capture_Click" Background="#2563EB" Foreground="White" ToolTip="他のアプリを静止して範囲選択・拡大・注釈 · Ctrl+Alt+1"/>
+          <Button Content="ノートを全画面" Click="Present_Click" ToolTip="ノートを全画面表示 · Ctrl+Alt+4"/><Button Content="設定" Click="Settings_Click"/>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -29,6 +29,9 @@
         <RadioButton Content="文字 T" Tag="Text" GroupName="Tool" Style="{StaticResource ToolStyle}" Checked="Tool_Checked" ToolTip="画面上をクリックして直接入力。ダブルクリックまたはF2で再編集"/>
         <ComboBox x:Name="TextSizePicker" Width="67" IsEditable="False" SelectedIndex="1" SelectionChanged="TextSize_Changed" ToolTip="文字サイズ（選択した文字にも適用）"><ComboBoxItem Content="24"/><ComboBoxItem Content="32"/><ComboBoxItem Content="40"/><ComboBoxItem Content="56"/><ComboBoxItem Content="72"/><ComboBoxItem Content="96"/></ComboBox>
         <Button Content="画像" Click="Image_Click"/>
+        <Button Content="コピー" Click="Copy_Click" ToolTip="選択アイテムをコピー Ctrl+C" Focusable="False"/><Button Content="貼付" Click="Paste_Click" ToolTip="クリップボードから貼り付け Ctrl+V" Focusable="False"/>
+        <Button Content="トリミング" Click="Crop_Click" ToolTip="画像を選択してから、残す部分をドラッグ" Focusable="False"/>
+        <StackPanel x:Name="CropActions" Orientation="Horizontal" Visibility="Collapsed"><Button Content="切取を確定 Enter" Click="ApplyCrop_Click" Focusable="False"/><Button Content="取消 Esc" Click="CancelCrop_Click" Focusable="False"/></StackPanel>
         <Rectangle Width="1" Fill="{DynamicResource LineBrush}" Margin="10,4"/>
         <Button Background="#243246" Width="29" Height="29" Tag="#243246" Click="Color_Click" ToolTip="墨色"/><Button Background="#E5484D" Width="29" Height="29" Tag="#E5484D" Click="Color_Click" ToolTip="赤"/>
         <Button Background="#2563EB" Width="29" Height="29" Tag="#2563EB" Click="Color_Click" ToolTip="青"/><Button Background="#0D9474" Width="29" Height="29" Tag="#0D9474" Click="Color_Click" ToolTip="緑"/>

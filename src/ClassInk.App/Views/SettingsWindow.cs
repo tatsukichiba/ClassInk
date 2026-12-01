@@ -25,8 +25,8 @@ public sealed class SettingsWindow : Window
             panel.Children.Add(picker); return picker;
         }
         var capture = DisplayPicker("キャプチャ対象", current.CaptureDisplay, "マウスカーソルがあるディスプレイ");
-        var projection = DisplayPicker("投影先", current.PresentationDisplay, "マウスカーソルがあるディスプレイ");
-        var labels = new[] { "画面注釈", "即時キャプチャ", "ノートを表示", "投影の切り替え" };
+        var projection = DisplayPicker("ノートの全画面表示先", current.PresentationDisplay, "マウスカーソルがあるディスプレイ");
+        var labels = new[] { "画面拡大", "即時キャプチャ", "ノートを表示", "ノート全画面の切り替え" };
         var inputs = new List<TextBox>();
         for (var i=0; i<4; i++)
         {

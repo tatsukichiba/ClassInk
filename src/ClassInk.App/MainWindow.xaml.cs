@@ -41,6 +41,8 @@ public partial class MainWindow : Window
         vm.PageChanging += () => { if (presentation is null) Editor.Flush(); };
         vm.Edited += () => { thumbnails.Stop(); thumbnails.Start(); };
         Editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+        Editor.ImageCropRequested += CropImage;
+        Editor.RegionChanged += _=>CropActions.Visibility=Editor.IsCroppingImage?Visibility.Visible:Visibility.Collapsed;
         Editor.ToolChanged += tool =>
         {
             foreach (var button in Descendants<RadioButton>(this))
@@ -104,6 +106,11 @@ public partial class MainWindow : Window
         {
             if (e.Key == Key.S) { e.Handled = true; Save_Click(this, new()); }
             else if (e.Key == Key.O) { e.Handled = true; Open_Click(this, new()); }
+            else if (!Editor.IsEditingText && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase)
+            {
+                if (e.Key==Key.C) { Copy_Click(this,new()); e.Handled=true; }
+                else if (e.Key==Key.V) { Paste_Click(this,new()); e.Handled=true; }
+            }
         }
         else if (!Editor.IsEditingText && Keyboard.Modifiers == ModifierKeys.None && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase && Keyboard.FocusedElement is not ComboBox)
         {
@@ -275,7 +282,11 @@ public partial class MainWindow : Window
                 annotation = new ScreenAnnotationWindow(bitmap);
                 annotation.SendRequested += transfer =>
                 {
-                    vm.ImportCapture(transfer.Background, transfer.Width, transfer.Height, transfer.Annotations, transfer.NewPage, transfer.Flattened);
+                    var previous=vm.CurrentPage!.Objects.Select(o=>o.Id).ToHashSet();
+                    var ids=transfer.Flattened && !transfer.NewPage
+                        ? vm.PasteObjects(CanvasClipboard.Image(transfer.Background,transfer.Width,transfer.Height))
+                        : ImportScreen(transfer,previous);
+                    Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids);
                     sentToNotebook = true;
                     annotation?.Close(); ShowNotebook(); Status.Text = "画面をノートに取り込みました。選択ツール・消しゴムで注釈を編集できます。";
                 };
@@ -296,6 +307,47 @@ public partial class MainWindow : Window
         finally { capturing = false; }
     }
     private void ShowNotebook() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
+    private Guid[] ImportScreen(CaptureTransfer transfer, HashSet<Guid> previous)
+    {
+        vm.ImportCapture(transfer.Background,transfer.Width,transfer.Height,transfer.Annotations,transfer.NewPage,transfer.Flattened);
+        return vm.CurrentPage!.Objects.Where(o=>transfer.NewPage || !previous.Contains(o.Id)).Select(o=>o.Id).ToArray();
+    }
+    private void Copy_Click(object sender,RoutedEventArgs e)
+    {
+        try { Editor.Flush(); CanvasClipboard.Copy(CanvasClipboard.Selection(vm.Notebook,Editor.GetSelectedObjects())); Status.Text="選択アイテムをコピーしました。Ctrl+Vで貼り付けできます。"; }
+        catch(Exception error) { Report("コピーできません",error); }
+    }
+    private void Paste_Click(object sender,RoutedEventArgs e)
+    {
+        if(documentBusy) return;
+        try
+        {
+            Editor.Flush(); var content=CanvasClipboard.Read();
+            if(content is null) { Status.Text="クリップボードに画像またはClassInkのアイテムがありません。"; return; }
+            foreach(var bytes in content.Assets.Values) NoteEditor.Decode(bytes);
+            var ids=vm.PasteObjects(content); Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids);
+            Status.Text="貼り付けました。ドラッグで移動・枠でサイズ変更。画像は「トリミング」で切り取れます。";
+        }
+        catch(Exception error) { Report("貼り付けできません",error); }
+    }
+    private void Crop_Click(object sender,RoutedEventArgs e)
+    {
+        if(!Editor.BeginImageCrop()) { Status.Text="選択ツールで画像を1つ選択してから「トリミング」を押してください。"; return; }
+        Status.Text="画像に残す範囲をドラッグ（Shiftで正方形）→ Enterで確定 / Escで取消。Undoで元に戻せます。";
+    }
+    private void ApplyCrop_Click(object sender,RoutedEventArgs e) { if(!Editor.ApplyImageCrop()) Status.Text="画像に残す範囲をドラッグしてください。"; }
+    private void CancelCrop_Click(object sender,RoutedEventArgs e) { Editor.CancelImageCrop(); Status.Text="トリミングを取り消しました。"; }
+    private void CropImage(Guid id,Rect region)
+    {
+        try
+        {
+            Editor.Flush(); var image=vm.CurrentPage!.Objects.OfType<ImageObject>().Single(o=>o.Id==id);
+            var crop=CanvasRegions.CropImage(image,vm.Notebook.Assets[image.AssetId],region);
+            vm.CropImage(id,crop.Bytes,crop.Bounds.X,crop.Bounds.Y,crop.Bounds.Width,crop.Bounds.Height);
+            Editor.SelectObjects([id]); Status.Text="画像をトリミングしました。Ctrl+Zで元に戻せます。";
+        }
+        catch(Exception error) { Report("画像を切り取れません",error); }
+    }
     private void Present_Click(object sender, RoutedEventArgs e)
     {
         if (annotation is not null || documentBusy) return;

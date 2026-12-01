@@ -1,0 +1,24 @@
+name: Windows build and tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build
+        run: dotnet build ClassInk.sln --configuration Release --nologo
+      - name: Test models, persistence, editing and Windows integration
+        run: dotnet run --project tests/ClassInk.Tests --configuration Release --no-build

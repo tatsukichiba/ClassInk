@@ -1,0 +1,55 @@
+using System.Text.Json;
+using System.Windows;
+using ClassInk.Windows;
+using ClassInk.Core;
+using ClassInk.Infrastructure;
+
+namespace ClassInk.App.Controls;
+
+public static class CanvasClipboard
+{
+    public const string Format = "ClassInk.CanvasObjects.v1";
+    private sealed record Payload(NotebookPage Page, Dictionary<string,byte[]> Assets);
+    public static Notebook Image(byte[] png, double width, double height) => new()
+    {
+        Pages=[new NotebookPage { Width=width,Height=height,Background=BackgroundKind.Blank,
+            Objects=[new ImageObject { AssetId="clipboard.png",Width=width,Height=height }] }],
+        Assets=new() { ["clipboard.png"]=png }
+    };
+    public static Notebook Selection(Notebook notebook, List<CanvasObject> objects)
+    {
+        if (objects.Count == 0) throw new InvalidOperationException("コピーするオブジェクトを選択してください。");
+        var bounds = Rect.Empty;
+        foreach (var obj in objects)
+            bounds.Union(obj is InkStroke stroke ? NoteEditor.ToStroke(stroke).GetBounds() : new Rect(obj.X,obj.Y,obj.Width,obj.Height));
+        if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) throw new InvalidOperationException("コピーできる範囲がありません。");
+        var page = new NotebookPage { Title = "コピー", Width = bounds.Width, Height = bounds.Height, Background = BackgroundKind.Blank,
+            Objects = objects.Select(o => CoordinateTransform.Transform(o,1,-bounds.X,-bounds.Y)).ToList() };
+        foreach (var image in page.Objects.OfType<ImageObject>()) image.IsBackground=false;
+        var ids = page.Objects.OfType<ImageObject>().Select(o=>o.AssetId).Distinct();
+        return new Notebook { Pages=[page], Assets=ids.ToDictionary(id=>id,id=>notebook.Assets[id]) };
+    }
+    public static string Serialize(Notebook notebook) => JsonSerializer.Serialize(new Payload(notebook.Pages[0],notebook.Assets),ModelJson.Options);
+    public static Notebook Deserialize(string json)
+    {
+        if (json.Length > 128*1024*1024) throw new InvalidOperationException("クリップボードの内容が大きすぎます。");
+        var data=JsonSerializer.Deserialize<Payload>(json,ModelJson.Options) ?? throw new InvalidOperationException("クリップボードが空です。");
+        if (data.Page is null || data.Assets is null) throw new InvalidOperationException("クリップボードの形式が不正です。");
+        var notebook = new Notebook { Pages=[data.Page],Assets=data.Assets };
+        NotebookStore.Validate(notebook); return notebook;
+    }
+    public static void Copy(Notebook notebook)
+    {
+        var png=NoteEditor.EncodePng(NoteEditor.Render(notebook.Pages[0],notebook.Assets,96));
+        ClipboardService.Write(png,Format,Serialize(notebook));
+    }
+    public static Notebook? Read()
+    {
+        var content=ClipboardService.Read(Format);
+        if (content.Metadata is string json) return Deserialize(json);
+        if (content.Png is not { } bytes) return null;
+        var bitmap=NoteEditor.Decode(bytes);
+        var notebook=Image(bytes,bitmap.PixelWidth,bitmap.PixelHeight);
+        NotebookStore.Validate(notebook); return notebook;
+    }
+}

@@ -11,7 +11,7 @@ using Path = System.Windows.Shapes.Path;
 
 namespace ClassInk.App.Controls;
 
-public enum EditorTool { Pen, Highlighter, Eraser, Select, Pan, Line, Arrow, Rectangle, Ellipse, Text }
+public enum EditorTool { Pen, Highlighter, Eraser, Select, Pan, Line, Arrow, Rectangle, Ellipse, Text, Region }
 
 public sealed class NoteEditor : UserControl
 {
@@ -23,6 +23,12 @@ public sealed class NoteEditor : UserControl
     private readonly Border paper = new() { Margin = new Thickness(28), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private readonly ScaleTransform scale = new(1, 1);
     private readonly Canvas textLayer = new();
+    private readonly Canvas regionLayer = new() { IsHitTestVisible = false };
+    private readonly Rectangle regionOutline = new() { Stroke = Brushes.DodgerBlue, StrokeThickness = 2, Fill = new SolidColorBrush(Color.FromArgb(35,37,99,235)), StrokeDashArray = new DoubleCollection { 4,2 } };
+    private Point? regionStart;
+    private Rect? selectedRegion;
+    private Guid? cropImageId;
+    private Rect? cropLimit;
     private Border? textFrame;
     private TextBox? textInput;
     private FrameworkElement? textElement;
@@ -39,17 +45,23 @@ public sealed class NoteEditor : UserControl
     private ShapeObject? drawing;
     private FrameworkElement? preview;
     private FrameworkElement? movingElement;
+    private StrokeCollection? movingStrokes;
+    private Point strokePosition;
     private Point objectStart;
     private Point objectPosition;
     private EditorTool tool;
     public EditorTool Tool
     {
         get => tool;
-        set { if (tool == value) return; CommitTextEditing(); tool = value; UpdateTool(); ToolChanged?.Invoke(value); }
+        set { if (tool == value) return; CommitTextEditing(); if (value != EditorTool.Region) ClearRegion(); tool = value; UpdateTool(); ToolChanged?.Invoke(value); }
     }
     public string PenColor { get; set; } = "#243246";
     public double PenWidth { get; set; } = 3;
     public bool WheelZoom { get; set; }
+    public bool AllowBackgroundSelection { get; set; } = true;
+    public Rect? SelectedRegion => selectedRegion;
+    public bool IsSelectingRegion => regionStart.HasValue;
+    public bool IsCroppingImage => cropImageId.HasValue;
     public bool EdgeToEdge
     {
         get => paper.Margin.Left == 0;
@@ -69,10 +81,12 @@ public sealed class NoteEditor : UserControl
     public event Action<double>? ZoomChanged;
     public event Action<EditorTool>? ToolChanged;
     public event Action<double>? TextStyleChanged;
+    public event Action<Rect?>? RegionChanged;
+    public event Action<Guid, Rect>? ImageCropRequested;
     public NoteEditor()
     {
         Focusable = true;
-        Surface.Children.Add(images); Surface.Children.Add(Ink); Surface.Children.Add(textLayer);
+        Surface.Children.Add(images); Surface.Children.Add(Ink); Surface.Children.Add(textLayer); Surface.Children.Add(regionLayer);
         paper.Child = Surface; paper.LayoutTransform = scale; Scroller.Content = paper; Content = Scroller;
         Ink.StrokeCollected += (_, _) => QueueCommit();
         Ink.Strokes.StrokesChanged += (_, _) => QueueCommit();
@@ -88,7 +102,7 @@ public sealed class NoteEditor : UserControl
         Ink.PreviewMouseLeftButtonDown += OnDrawStart;
         Ink.PreviewMouseMove += OnDrawMove;
         Ink.PreviewMouseLeftButtonUp += OnDrawEnd;
-        Ink.LostMouseCapture += (_, _) => { if (drawing is not null) FinishShape(); if (movingElement is not null) FinishObjectMove(); };
+        Ink.LostMouseCapture += (_, _) => { if (drawing is not null) FinishShape(); if (movingElement is not null) FinishObjectMove(); if (movingStrokes is not null) { movingStrokes=null; QueueCommit(); } if (regionStart.HasValue) FinishRegion(); };
         PreviewMouseDown += OnPanStart; PreviewMouseMove += OnPanMove; PreviewMouseUp += OnPanEnd;
         PreviewMouseWheel += OnWheel;
         PreviewKeyDown += OnEditorKeyDown;
@@ -99,11 +113,14 @@ public sealed class NoteEditor : UserControl
         Ink.EditingMode = IsEditingText ? InkCanvasEditingMode.None : Tool switch { EditorTool.Pen or EditorTool.Highlighter => InkCanvasEditingMode.Ink, EditorTool.Eraser => InkCanvasEditingMode.EraseByStroke, EditorTool.Select => InkCanvasEditingMode.Select, _ => InkCanvasEditingMode.None };
         Ink.DefaultDrawingAttributes = new DrawingAttributes { Color = (Color)ColorConverter.ConvertFromString(PenColor), Width = Tool == EditorTool.Highlighter ? PenWidth * 5 : PenWidth, Height = Tool == EditorTool.Highlighter ? PenWidth * 5 : PenWidth, IsHighlighter = Tool == EditorTool.Highlighter, FitToCurve = true, IgnorePressure = false };
         Cursor = Tool == EditorTool.Pan ? Cursors.Hand : Cursors.Arrow;
+        Ink.UseCustomCursor = true;
+        Ink.Cursor = Tool is EditorTool.Pen or EditorTool.Highlighter or EditorTool.Eraser ? Cursors.Cross : Cursor;
     }
     public void LoadPage(NotebookPage value, IReadOnlyDictionary<string, byte[]> assetData)
     {
         // A history replay replaces the model; it must not commit an obsolete editing draft.
         EndTextEditing(false);
+        ClearRegion();
         loading = true;
         try
         {
@@ -118,7 +135,7 @@ public sealed class NoteEditor : UserControl
                 else
                 {
                     var element = CreateElement(obj, assets);
-                    if (obj is ImageObject { IsBackground: true }) images.Children.Add(element);
+                    if (obj is ImageObject { IsBackground: true } && !AllowBackgroundSelection) images.Children.Add(element);
                     else Ink.Children.Add(element);
                 }
             }
@@ -213,6 +230,11 @@ public sealed class NoteEditor : UserControl
     private void OnDrawStart(object sender, MouseButtonEventArgs e)
     {
         var position = e.GetPosition(Ink);
+        if (Tool == EditorTool.Region)
+        {
+            regionStart = position; SetRegion(CanvasRegions.FromDrag(position,position,RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)));
+            Ink.CaptureMouse(); e.Handled = true; return;
+        }
         if (Tool is EditorTool.Select or EditorTool.Text && e.ClickCount == 2)
         {
             var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => el.Tag is TextObject && new Rect(InkCanvas.GetLeft(el), InkCanvas.GetTop(el), el.Width, el.Height).Contains(position));
@@ -220,6 +242,15 @@ public sealed class NoteEditor : UserControl
         }
         if (Tool == EditorTool.Select)
         {
+            var hitStroke=Ink.Strokes.HitTest(position,8/Zoom).LastOrDefault();
+            if (hitStroke is not null)
+            {
+                var bounds=Ink.GetSelectionBounds(); var edge=8/Zoom;
+                if (Ink.GetSelectedStrokes().Contains(hitStroke) && !bounds.IsEmpty &&
+                    (Math.Abs(position.X-bounds.Left)<edge || Math.Abs(position.X-bounds.Right)<edge || Math.Abs(position.Y-bounds.Top)<edge || Math.Abs(position.Y-bounds.Bottom)<edge)) return;
+                Ink.Select(new StrokeCollection {hitStroke}); movingStrokes=Ink.GetSelectedStrokes(); strokePosition=position;
+                Ink.CaptureMouse(); e.Handled=true; return;
+            }
             var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => new Rect(InkCanvas.GetLeft(el),InkCanvas.GetTop(el),el.Width,el.Height).Contains(position));
             if (element is not null)
             {
@@ -260,6 +291,17 @@ public sealed class NoteEditor : UserControl
     }
     private void OnDrawMove(object sender, MouseEventArgs e)
     {
+        if (movingStrokes is not null)
+        {
+            var current=e.GetPosition(Ink); var delta=current-strokePosition;
+            movingStrokes.Transform(new Matrix(1,0,0,1,delta.X,delta.Y),false); strokePosition=current;
+            e.Handled=true; return;
+        }
+        if (regionStart is { } regionOrigin)
+        {
+            SetRegion(CanvasRegions.FromDrag(regionOrigin,e.GetPosition(Ink),RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)));
+            e.Handled = true; return;
+        }
         if (movingElement is not null)
         {
             var delta = e.GetPosition(Ink)-objectStart;
@@ -269,6 +311,11 @@ public sealed class NoteEditor : UserControl
         }
         if (drawing is null || dragStart is not { } start) return;
         var point = e.GetPosition(Ink);
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && drawing.Kind is ShapeKind.Rectangle or ShapeKind.Ellipse)
+        {
+            var bounds = CanvasRegions.FromDrag(start,point,new Rect(0,0,Surface.Width,Surface.Height),true);
+            point = new Point(point.X < start.X ? bounds.Left : bounds.Right,point.Y < start.Y ? bounds.Top : bounds.Bottom);
+        }
         drawing.X = Math.Min(start.X, point.X); drawing.Y = Math.Min(start.Y, point.Y);
         drawing.Width = Math.Max(1, Math.Abs(point.X-start.X)); drawing.Height = Math.Max(1, Math.Abs(point.Y-start.Y));
         drawing.ReverseX = point.X < start.X; drawing.ReverseY = point.Y < start.Y;
@@ -276,11 +323,63 @@ public sealed class NoteEditor : UserControl
     }
     private void OnDrawEnd(object sender, MouseButtonEventArgs e)
     {
+        if (movingStrokes is not null) { movingStrokes=null; QueueCommit(); Ink.ReleaseMouseCapture(); e.Handled=true; return; }
+        if (regionStart is { } origin) { SetRegion(CanvasRegions.FromDrag(origin,e.GetPosition(Ink),RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))); FinishRegion(); Ink.ReleaseMouseCapture(); e.Handled = true; return; }
         if (movingElement is not null) { FinishObjectMove(); Ink.ReleaseMouseCapture(); e.Handled = true; return; }
         if (drawing is null) return; FinishShape(); Ink.ReleaseMouseCapture(); e.Handled = true;
     }
     private void FinishShape() { drawing = null; dragStart = null; preview = null; QueueCommit(); }
     private void FinishObjectMove() { movingElement = null; QueueCommit(); }
+    private Rect RegionLimit => cropLimit ?? new Rect(0,0,Surface.Width,Surface.Height);
+    private void SetRegion(Rect bounds)
+    {
+        selectedRegion = bounds;
+        if (!regionLayer.Children.Contains(regionOutline)) regionLayer.Children.Add(regionOutline);
+        regionOutline.Width = bounds.Width; regionOutline.Height = bounds.Height; regionOutline.StrokeThickness = 2/Zoom;
+        Canvas.SetLeft(regionOutline,bounds.Left); Canvas.SetTop(regionOutline,bounds.Top);
+        RegionChanged?.Invoke(bounds);
+    }
+    private void FinishRegion()
+    {
+        regionStart = null;
+        if (selectedRegion is not { Width: >= 2, Height: >= 2 }) { selectedRegion = null; regionLayer.Children.Clear(); }
+        RegionChanged?.Invoke(selectedRegion);
+    }
+    public void SelectRegion(Point start,Point end,bool square=false) => SetRegion(CanvasRegions.FromDrag(start,end,RegionLimit,square));
+    public void ClearRegion()
+    {
+        selectedRegion = null; cropImageId = null; cropLimit = null; regionStart = null; regionLayer.Children.Clear(); RegionChanged?.Invoke(null);
+    }
+    public bool BeginImageCrop()
+    {
+        CommitTextEditing();
+        var elements = Ink.GetSelectedElements().OfType<FrameworkElement>().ToList();
+        if (elements.Count != 1 || elements[0].Tag is not ImageObject) return false;
+        var element = elements[0]; Tool = EditorTool.Region;
+        cropImageId = ((ImageObject)element.Tag).Id;
+        cropLimit = new Rect(InkCanvas.GetLeft(element),InkCanvas.GetTop(element),element.Width,element.Height);
+        cropLimit = Rect.Intersect(cropLimit.Value,new Rect(0,0,Surface.Width,Surface.Height));
+        if (cropLimit.Value.IsEmpty) { ClearRegion(); Tool = EditorTool.Select; return false; }
+        RegionChanged?.Invoke(null); return true;
+    }
+    public bool ApplyImageCrop()
+    {
+        if (cropImageId is not { } id || selectedRegion is not { Width: >= 2, Height: >= 2 } region) return false;
+        ClearRegion(); Tool = EditorTool.Select; ImageCropRequested?.Invoke(id,region); return true;
+    }
+    public void CancelImageCrop() { ClearRegion(); Tool = EditorTool.Select; }
+    public List<CanvasObject> GetSelectedObjects()
+    {
+        var ids = Ink.GetSelectedElements().OfType<FrameworkElement>().Select(e => ((CanvasObject)e.Tag).Id).ToHashSet();
+        foreach (var stroke in Ink.GetSelectedStrokes()) ids.Add(FromStroke(stroke).Id);
+        return GetObjects().Where(o => ids.Contains(o.Id)).ToList();
+    }
+    public void SelectObjects(IEnumerable<Guid> ids)
+    {
+        var selected = ids.ToHashSet();
+        Ink.Select(new StrokeCollection(Ink.Strokes.Where(s => selected.Contains(FromStroke(s).Id))),
+            Ink.Children.OfType<FrameworkElement>().Where(e => e.Tag is CanvasObject o && selected.Contains(o.Id)).Cast<UIElement>().ToList());
+    }
     public void InsertText(Point point)
     {
         CommitTextEditing();
@@ -402,9 +501,10 @@ public sealed class NoteEditor : UserControl
             return;
         }
         if (e.Key == Key.Delete) { DeleteSelection(); e.Handled = true; }
+        else if (e.Key == Key.Enter && IsCroppingImage) { ApplyImageCrop(); e.Handled = true; }
         else if (e.Key == Key.F2) { EditSelectedText(); e.Handled = true; }
         else if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.Control) { DuplicateSelection(); e.Handled = true; }
-        else if (e.Key == Key.Escape) { Ink.Select(new StrokeCollection(), Array.Empty<UIElement>()); Tool = EditorTool.Select; e.Handled = true; }
+        else if (e.Key == Key.Escape) { ClearRegion(); Ink.Select(new StrokeCollection(), Array.Empty<UIElement>()); Tool = EditorTool.Select; e.Handled = true; }
     }
     private static bool IsInside(DependencyObject? source, DependencyObject ancestor)
     {

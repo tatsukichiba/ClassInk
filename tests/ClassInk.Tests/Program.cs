@@ -24,6 +24,17 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if(args.Contains("--clipboard-probe") || args.Contains("--clipboard-read-probe"))
+        {
+            Run("native clipboard round trip",()=>
+            {
+                if(args.Contains("--clipboard-probe")) { var n=Sample(); CanvasClipboard.Copy(CanvasClipboard.Selection(n,n.Pages[0].Objects)); }
+                var restored=CanvasClipboard.Read(); Check(restored is not null); Equal(4,restored!.Pages[0].Objects.Count);
+                Check(Clipboard.GetImage() is not null);
+                var standard=ClipboardService.Read("ClassInk.Test.UnknownFormat"); Check(standard.Png is not null); Check(NoteEditor.Decode(standard.Png!).PixelWidth>0);
+            });
+            return failed==0?0:1;
+        }
         if (args.Contains("--preview"))
         {
             var application = new Application();
@@ -105,7 +116,7 @@ internal static class Program
         {
             var vm = new NotebookViewModel(); var n = Sample(); var ink = n.Pages[0].Objects[1];
             vm.ImportCapture(n.Assets["sample.png"],1920,1080,[ink],true,false);
-            Equal(2,vm.Pages.Count); Check(vm.CurrentPage!.Objects[0] is ImageObject { IsBackground:true }); Check(vm.CurrentPage.Objects[1] is ClassInk.Core.InkStroke);
+            Equal(2,vm.Pages.Count); Check(vm.CurrentPage!.Objects[0] is ImageObject { IsBackground:false }); Check(vm.CurrentPage.Objects[1] is ClassInk.Core.InkStroke);
             var objects = vm.CurrentPage.Objects.Where(o=>o is not ClassInk.Core.InkStroke).ToList(); vm.ReplaceObjects(objects); Equal(1,vm.CurrentPage.Objects.Count);
             vm.Undo(); Equal(2,vm.CurrentPage.Objects.Count); vm.Undo(); Equal(1,vm.Pages.Count); vm.Redo(); Equal(2,vm.Pages.Count);
         });
@@ -234,6 +245,104 @@ internal static class Program
                 Check(Math.Abs(before.X-after.X)<1 && Math.Abs(before.Y-after.Y)<1);
             }
             finally { window.Close(); }
+        });
+        Run("arbitrary region selection supports reverse drag and square constraint",()=>
+        {
+            var limit=new Rect(0,0,800,600);
+            Equal(new Rect(50,80,200,120),CanvasRegions.FromDrag(new Point(250,200),new Point(50,80),limit,false));
+            foreach(var end in new[] {new Point(450,400),new Point(50,400),new Point(450,100),new Point(50,100)})
+            {
+                var square=CanvasRegions.FromDrag(new Point(250,250),end,limit,true);
+                Equal(square.Width,square.Height); Check(limit.Contains(square));
+            }
+            var edge=CanvasRegions.FromDrag(new Point(750,550),new Point(1100,900),limit,true);
+            Equal(50d,edge.Width); Equal(50d,edge.Height);
+        });
+        Run("crop maps logical selection through image scaling and offsets",()=>
+        {
+            var pixels=CanvasRegions.PixelBounds(new Rect(150,225,100,50),new Rect(100,200,400,200),800,400);
+            Equal(new Int32Rect(100,50,200,100),pixels);
+            var clipped=CanvasRegions.PixelBounds(new Rect(50,150,100,100),new Rect(100,200,400,200),800,400);
+            Equal(new Int32Rect(0,0,100,100),clipped);
+            Throws<ArgumentException>(()=>CanvasRegions.PixelBounds(new Rect(900,900,50,50),new Rect(100,200,400,200),800,400));
+        });
+        Run("screen selection works over unannotated background and changes no model",()=>
+        {
+            var n=Sample(); var editor=new NoteEditor { Tool=EditorTool.Region,AllowBackgroundSelection=false };
+            editor.LoadPage(n.Pages[0],n.Assets); var before=JsonSerializer.Serialize(editor.GetObjects(),ModelJson.Options);
+            editor.SelectRegion(new Point(120,250),new Point(420,370)); Equal(new Rect(120,250,300,120),editor.SelectedRegion!.Value);
+            Equal(before,JsonSerializer.Serialize(editor.GetObjects(),ModelJson.Options));
+            var bitmap=CanvasRegions.Crop(NoteEditor.Render(n.Pages[0],n.Assets,96),editor.SelectedRegion.Value,new Rect(0,0,n.Pages[0].Width,n.Pages[0].Height));
+            Check(bitmap.PixelWidth is >=300 and <=301); Check(bitmap.PixelHeight is >=120 and <=121);
+            editor.Tool=EditorTool.Pen; Check(editor.SelectedRegion is null);
+        });
+        Run("legacy notebook background is selectable and editable",()=>
+        {
+            var vm=new NotebookViewModel(); vm.Reset(Sample()); var editor=new NoteEditor { Tool=EditorTool.Select };
+            editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); editor.ObjectsChanged+=objects=>vm.ReplaceObjects(objects);
+            var image=vm.CurrentPage!.Objects.OfType<ImageObject>().Single(); editor.SelectObjects([image.Id]); Equal(1,editor.GetSelectedObjects().Count);
+            var view=editor.Ink.Children.OfType<System.Windows.Controls.Image>().Single(); InkCanvas.SetLeft(view,180); editor.Flush();
+            Equal(180d,vm.CurrentPage.Objects.OfType<ImageObject>().Single().X); vm.Undo(); Equal(100d,vm.CurrentPage.Objects.OfType<ImageObject>().Single().X);
+        });
+        Run("image crop has a constrained selection and explicit cancel/apply",()=>
+        {
+            var n=Sample(); var editor=new NoteEditor(); editor.LoadPage(n.Pages[0],n.Assets);
+            Check(!editor.BeginImageCrop()); var image=n.Pages[0].Objects.OfType<ImageObject>().Single(); editor.SelectObjects([image.Id]);
+            Check(editor.BeginImageCrop()); editor.SelectRegion(new Point(0,0),new Point(350,350));
+            Check(editor.IsCroppingImage); Equal(100d,editor.SelectedRegion!.Value.X); Equal(200d,editor.SelectedRegion.Value.Y);
+            editor.CancelImageCrop(); Check(!editor.IsCroppingImage && editor.SelectedRegion is null);
+            Equal(image.AssetId,editor.GetObjects().OfType<ImageObject>().Single().AssetId);
+            editor.SelectObjects([image.Id]); Check(editor.BeginImageCrop()); editor.SelectRegion(new Point(120,250),new Point(320,400),true);
+            Guid? received=null; Rect actual=Rect.Empty; editor.ImageCropRequested+=(id,region)=> { received=id; actual=region; };
+            Check(editor.ApplyImageCrop()); Equal(image.Id,received); Equal(actual.Width,actual.Height); Check(!editor.IsCroppingImage);
+        });
+        Run("cropping preserves independent annotations and undo restores original asset",()=>
+        {
+            var vm=new NotebookViewModel(); vm.Reset(Sample()); var image=vm.CurrentPage!.Objects.OfType<ImageObject>().Single();
+            var annotationIds=vm.CurrentPage.Objects.Where(o=>o is not ImageObject).Select(o=>o.Id).ToArray();
+            var source=NoteEditor.Decode(vm.Notebook.Assets[image.AssetId]); var region=new Rect(250,300,450,253);
+            var bitmap=CanvasRegions.Crop(source,region,new Rect(image.X,image.Y,image.Width,image.Height));
+            vm.CropImage(image.Id,NoteEditor.EncodePng(bitmap),region.X,region.Y,region.Width,region.Height);
+            var cropped=vm.CurrentPage.Objects.OfType<ImageObject>().Single(); Equal(image.Id,cropped.Id); Equal(450d,cropped.Width); Check(cropped.AssetId!=image.AssetId);
+            Check(annotationIds.SequenceEqual(vm.CurrentPage.Objects.Where(o=>o is not ImageObject).Select(o=>o.Id)));
+            vm.Undo(); Equal(image.AssetId,vm.CurrentPage.Objects.OfType<ImageObject>().Single().AssetId);
+            Equal(640,NoteEditor.Decode(vm.Notebook.Assets[image.AssetId]).PixelWidth);
+            vm.Redo(); Check(vm.CurrentPage.Objects.OfType<ImageObject>().Single().AssetId!=image.AssetId);
+            var path=Path.Combine(Output,"cropped.classink"); Store.SaveAsync(vm.Notebook,path).GetAwaiter().GetResult(); var loaded=Store.LoadAsync(path).GetAwaiter().GetResult();
+            var saved=loaded.Pages[0].Objects.OfType<ImageObject>().Single(); Equal(cropped.AssetId,saved.AssetId); Equal(bitmap.PixelWidth,NoteEditor.Decode(loaded.Assets[saved.AssetId]).PixelWidth);
+        });
+        Run("clipboard preserves editable objects, assets and independent paste IDs",()=>
+        {
+            var source=Sample(); var clipboard=CanvasClipboard.Selection(source,source.Pages[0].Objects);
+            var restored=CanvasClipboard.Deserialize(CanvasClipboard.Serialize(clipboard)); Equal(4,restored.Pages[0].Objects.Count); Equal(1,restored.Assets.Count);
+            var vm=new NotebookViewModel(); var first=vm.PasteObjects(restored); var second=vm.PasteObjects(restored);
+            Equal(8,vm.CurrentPage!.Objects.Count); Check(!first.Intersect(second).Any());
+            var images=vm.CurrentPage.Objects.OfType<ImageObject>().ToList(); Check(images[0].AssetId!=images[1].AssetId); Check(images.All(o=>!o.IsBackground));
+            Equal(2,vm.CurrentPage.Objects.OfType<TextObject>().Count()); Equal(2,vm.CurrentPage.Objects.OfType<ClassInk.Core.InkStroke>().Count());
+            vm.Undo(); Equal(4,vm.CurrentPage.Objects.Count); vm.Undo(); Equal(0,vm.CurrentPage.Objects.Count); vm.Redo(); Equal(4,vm.CurrentPage.Objects.Count);
+        });
+        Run("clipboard image stays selectable and small snippets are not enlarged",()=>
+        {
+            var vm=new NotebookViewModel(); var source=Sample(); var image=CanvasClipboard.Image(source.Assets["sample.png"],320,180);
+            var ids=vm.PasteObjects(image); Equal(1,ids.Length); var pasted=vm.CurrentPage!.Objects.OfType<ImageObject>().Single(); Equal(320d,pasted.Width); Equal(180d,pasted.Height);
+            var editor=new NoteEditor(); editor.LoadPage(vm.CurrentPage,vm.Notebook.Assets); editor.SelectObjects(ids); Equal(1,editor.GetSelectedObjects().Count); Check(editor.BeginImageCrop());
+        });
+        Run("screen enlargement starts unzoomed with arrow region selection",()=>
+        {
+            var n=Sample(); var window=new ClassInk.App.Views.ScreenAnnotationWindow(NoteEditor.Decode(n.Assets["sample.png"]));
+            try
+            {
+                Check(!window.StartZoomed); var editor=((Grid)window.Content).Children.OfType<NoteEditor>().Single();
+                Equal(EditorTool.Region,editor.Tool); Check(!editor.AllowBackgroundSelection); Equal(System.Windows.Input.Cursors.Arrow,editor.Ink.Cursor);
+                Check(window.Title.Contains("画面拡大"));
+            }
+            finally { window.Close(); }
+        });
+        Run("malformed clipboard is rejected",()=>
+        {
+            Throws<InvalidOperationException>(()=>CanvasClipboard.Deserialize("{}"));
+            var invalid=CanvasClipboard.Image(Sample().Assets["sample.png"],-1,100);
+            Throws<InvalidDataException>(()=>CanvasClipboard.Deserialize(CanvasClipboard.Serialize(invalid)));
         });
         Console.WriteLine($"RESULT: {passed} passed, {failed} failed"); return failed == 0 ? 0 : 1;
     }
