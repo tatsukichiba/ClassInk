@@ -53,7 +53,7 @@ internal sealed class InteractionPreviewWindow : Window
             };
             screen.Show();
         });
-        Button("投影を確認",()=>
+        Button("ノート全画面を確認",()=>
         {
             editor.Flush(); projection = new PresentationWindow(vm) { WindowState=WindowState.Maximized };
             projection.Closed += (_,_)=> { projection=null; editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); }; projection.Show();
