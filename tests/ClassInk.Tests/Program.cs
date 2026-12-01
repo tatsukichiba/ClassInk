@@ -15,7 +15,7 @@ using ClassInk.Windows;
 
 namespace ClassInk.Tests;
 
-internal static class Program
+internal static partial class Program
 {
     private static int failed;
     private static int passed;
@@ -344,6 +344,7 @@ internal static class Program
             var invalid=CanvasClipboard.Image(Sample().Assets["sample.png"],-1,100);
             Throws<InvalidDataException>(()=>CanvasClipboard.Deserialize(CanvasClipboard.Serialize(invalid)));
         });
+        RunLifecycleAndInputTests();
         Console.WriteLine($"RESULT: {passed} passed, {failed} failed"); return failed == 0 ? 0 : 1;
     }
     private static Notebook Sample()

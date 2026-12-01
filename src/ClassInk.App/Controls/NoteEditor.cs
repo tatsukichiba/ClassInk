@@ -53,7 +53,14 @@ public sealed class NoteEditor : UserControl
     public EditorTool Tool
     {
         get => tool;
-        set { if (tool == value) return; CommitTextEditing(); if (value != EditorTool.Region) ClearRegion(); tool = value; UpdateTool(); ToolChanged?.Invoke(value); }
+        set
+        {
+            if (tool == value) return;
+            CommitTextEditing();
+            if (value != EditorTool.Region) ClearRegion();
+            else Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+            tool = value; UpdateTool(); ToolChanged?.Invoke(value);
+        }
     }
     public string PenColor { get; set; } = "#243246";
     public double PenWidth { get; set; } = 3;
@@ -83,6 +90,13 @@ public sealed class NoteEditor : UserControl
     public event Action<double>? TextStyleChanged;
     public event Action<Rect?>? RegionChanged;
     public event Action<Guid, Rect>? ImageCropRequested;
+    public event Action? CopyRequested;
+    public event Action? PasteRequested;
+    public event Action? UndoRequested;
+    public event Action? RedoRequested;
+    private readonly ContextMenu contextActions = new();
+    private MenuItem copyAction = null!, pasteAction = null!, duplicateAction = null!, deleteAction = null!;
+    private MenuItem editTextAction = null!, cropAction = null!, applyCropAction = null!, cancelCropAction = null!;
     public NoteEditor()
     {
         Focusable = true;
@@ -106,7 +120,70 @@ public sealed class NoteEditor : UserControl
         PreviewMouseDown += OnPanStart; PreviewMouseMove += OnPanMove; PreviewMouseUp += OnPanEnd;
         PreviewMouseWheel += OnWheel;
         PreviewKeyDown += OnEditorKeyDown;
+        ConfigureContextMenu();
+        Ink.PreviewMouseRightButtonDown += (_, e) =>
+        {
+            CommitTextEditing();
+            if (Tool != EditorTool.Region) SelectAt(e.GetPosition(Ink));
+        };
         UpdateTool();
+    }
+    private void ConfigureContextMenu()
+    {
+        MenuItem Add(string title, Action action, string shortcut = "")
+        {
+            var item = new MenuItem { Header = title, InputGestureText = shortcut };
+            item.Click += (_, _) => action(); contextActions.Items.Add(item); return item;
+        }
+        Add("オブジェクトを選択", () => Tool = EditorTool.Select, "V");
+        Add("範囲を選択", () => Tool = EditorTool.Region);
+        Add("ペン", () => Tool = EditorTool.Pen, "P");
+        Add("文字を追加", () => Tool = EditorTool.Text, "T");
+        contextActions.Items.Add(new Separator());
+        copyAction = Add("コピー", () => CopyRequested?.Invoke(), "Ctrl+C");
+        pasteAction = Add("貼り付け", () => PasteRequested?.Invoke(), "Ctrl+V");
+        duplicateAction = Add("複製", DuplicateSelection, "Ctrl+D");
+        deleteAction = Add("削除", DeleteSelection, "Delete");
+        editTextAction = Add("文字を編集", EditSelectedText, "F2");
+        cropAction = Add("画像をトリミング", () => BeginImageCrop());
+        applyCropAction = Add("トリミングを確定", () => ApplyImageCrop(), "Enter");
+        cancelCropAction = Add("トリミングを取り消す", CancelImageCrop, "Esc");
+        contextActions.Items.Add(new Separator());
+        Add("元に戻す", () => UndoRequested?.Invoke(), "Ctrl+Z");
+        Add("やり直す", () => RedoRequested?.Invoke(), "Ctrl+Y");
+        Add("全体を表示", FitPage);
+        contextActions.Opened += (_, _) => UpdateContextMenuState();
+        Ink.ContextMenu = contextActions;
+    }
+    public MenuItem AddContextAction(string title, Action action)
+    {
+        var item = new MenuItem { Header = title };
+        item.Click += (_, _) => action(); contextActions.Items.Add(item); return item;
+    }
+    internal void UpdateContextMenuState()
+    {
+        var objects = GetSelectedObjects(); var selected = objects.Count > 0;
+        copyAction.IsEnabled = CopyRequested is not null && (selected || SelectedRegion is { Width: >= 2, Height: >= 2 });
+        pasteAction.IsEnabled = PasteRequested is not null;
+        duplicateAction.IsEnabled = deleteAction.IsEnabled = selected;
+        editTextAction.IsEnabled = objects.Count == 1 && objects[0] is TextObject;
+        cropAction.IsEnabled = objects.Count == 1 && objects[0] is ImageObject;
+        applyCropAction.Visibility = cancelCropAction.Visibility = IsCroppingImage ? Visibility.Visible : Visibility.Collapsed;
+        applyCropAction.IsEnabled = SelectedRegion is { Width: >= 2, Height: >= 2 };
+    }
+    public void SelectAt(Point position)
+    {
+        if (IsEditingText) return;
+        var stroke = Ink.Strokes.HitTest(position, 8 / Zoom).LastOrDefault();
+        if (stroke is not null)
+        {
+            if (!Ink.GetSelectedStrokes().Contains(stroke)) Ink.Select(new StrokeCollection { stroke });
+            return;
+        }
+        var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el =>
+            new Rect(InkCanvas.GetLeft(el), InkCanvas.GetTop(el), el.Width, el.Height).Contains(position));
+        if (element is not null && !Ink.GetSelectedElements().Contains(element)) Ink.Select(new StrokeCollection(), new[] { element });
+        else if (element is null) Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
     }
     public void UpdateTool()
     {
@@ -603,5 +680,15 @@ public sealed class NoteEditor : UserControl
     public static byte[] EncodePng(BitmapSource image)
     {
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image)); using var stream = new System.IO.MemoryStream(); encoder.Save(stream); return stream.ToArray();
+    }
+    public static BitmapSource RenderAnnotations(NotebookPage page, IReadOnlyDictionary<string, byte[]> assets)
+    {
+        var annotations = ModelJson.Clone(page);
+        annotations.Objects.RemoveAll(o => o is ImageObject { IsBackground: true });
+        var editor = new NoteEditor(); editor.LoadPage(annotations, assets); editor.Surface.Background = Brushes.Transparent;
+        editor.Surface.Measure(new Size(page.Width, page.Height));
+        editor.Surface.Arrange(new Rect(0, 0, page.Width, page.Height)); editor.Surface.UpdateLayout();
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(page.Width), (int)Math.Ceiling(page.Height), 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(editor.Surface); bitmap.Freeze(); return bitmap;
     }
 }

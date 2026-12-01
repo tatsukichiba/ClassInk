@@ -29,18 +29,33 @@ public partial class MainWindow : Window
     private HotkeyService? hotkeys;
     private ScreenAnnotationWindow? annotation;
     private PresentationWindow? presentation;
+    private DesktopInteractionSession? desktopSession;
     private bool synchronizing;
     private bool documentBusy;
     private bool closeApproved;
+    private bool isShuttingDown;
+    private bool isClosed;
+    private readonly Func<Task<bool>> confirmExit;
+    private readonly Func<Task> discardRecovery;
+    private readonly Action<string, Exception>? errorReporter;
     private bool capturing;
     private long recoveryRevision = -1;
-    public MainWindow()
+    public MainWindow() : this(null, null, null, true) { }
+    internal MainWindow(Func<Task<bool>>? confirmExit, Func<Task>? discardRecovery,
+        Action<string, Exception>? errorReporter = null, bool initializeServices = false)
     {
+        this.confirmExit = confirmExit ?? ConfirmSaveAsync;
+        this.discardRecovery = discardRecovery ?? ClearRecoveryAsync;
+        this.errorReporter = errorReporter;
         InitializeComponent(); DataContext = vm;
         vm.RenderRequested += RenderCurrentPage;
         vm.PageChanging += () => { if (presentation is null) Editor.Flush(); };
         vm.Edited += () => { thumbnails.Stop(); thumbnails.Start(); };
         Editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+        Editor.CopyRequested += () => Copy_Click(this, new());
+        Editor.PasteRequested += () => Paste_Click(this, new());
+        Editor.UndoRequested += vm.Undo;
+        Editor.RedoRequested += vm.Redo;
         Editor.ImageCropRequested += CropImage;
         Editor.RegionChanged += _=>CropActions.Visibility=Editor.IsCroppingImage?Visibility.Visible:Visibility.Collapsed;
         Editor.ToolChanged += tool =>
@@ -61,16 +76,21 @@ public partial class MainWindow : Window
         Editor.ZoomChanged += zoom => { synchronizing = true; ZoomSlider.Value = zoom; ZoomLabel.Text = $"{zoom:P0}"; synchronizing = false; };
         thumbnails.Tick += (_, _) => { thumbnails.Stop(); RefreshThumbnails(); };
         autosave.Tick += async (_, _) => await AutoSaveAsync();
-        SourceInitialized += (_, _) => { hotkeys = new HotkeyService(new WindowInteropHelper(this).Handle); hotkeys.Pressed += HotkeyPressed; };
-        Loaded += async (_, _) => await InitializeAsync();
+        if (initializeServices)
+        {
+            SourceInitialized += (_, _) => { hotkeys = new HotkeyService(new WindowInteropHelper(this).Handle); hotkeys.Pressed += HotkeyPressed; };
+            Loaded += async (_, _) => await InitializeAsync();
+        }
+        else Loaded += (_, _) => { RenderCurrentPage(); Editor.FitPage(); };
         Closing += OnClosing;
-        Closed += (_, _) => { autosave.Stop(); thumbnails.Stop(); hotkeys?.Dispose(); presentation?.Close(); annotation?.Close(); };
+        Closed += (_, _) => { isClosed = true; isShuttingDown = true; CloseAuxiliaryWindows(); };
         PreviewKeyDown += OnKeyDown;
     }
     private async Task InitializeAsync()
     {
         try { settings = await SettingsStore.LoadAsync(); }
         catch (Exception error) { Report("設定の読み込みに失敗したため初期値で起動します", error); }
+        if (isShuttingDown || isClosed) return;
         ApplyTheme();
         try
         {
@@ -154,7 +174,7 @@ public partial class MainWindow : Window
     }
     private async Task<bool> SaveAsync()
     {
-        Editor.Flush();
+        FlushActiveEditor();
         var path = vm.FilePath;
         if (path is null)
         {
@@ -179,7 +199,7 @@ public partial class MainWindow : Window
         await ioGate.WaitAsync();
         try
         {
-            Editor.Flush(); var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
+            FlushActiveEditor(); var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
             await Task.Run(() => store.SaveAsync(snapshot, SettingsStore.RecoveryPath)); recoveryRevision = revision;
             Status.Text = $"復旧用データを自動保存しました · {DateTime.Now:HH:mm:ss}";
         }
@@ -194,7 +214,7 @@ public partial class MainWindow : Window
     }
     private async Task<bool> ConfirmSaveAsync()
     {
-        Editor.Flush(); if (!vm.IsDirty) return true;
+        FlushActiveEditor(); if (!vm.IsDirty) return true;
         var result = MessageBox.Show(this, "変更したノートを保存しますか？", "ClassInk", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
         return result == MessageBoxResult.No || (result == MessageBoxResult.Yes && await SaveAsync());
     }
@@ -205,11 +225,28 @@ public partial class MainWindow : Window
         documentBusy = true;
         try
         {
-            if (!await ConfirmSaveAsync()) return;
-            autosave.Stop(); await ClearRecoveryAsync(); closeApproved = true; Close();
+            if (!await confirmExit()) return;
+            await discardRecovery();
+            isShuttingDown = true;
+            CloseAuxiliaryWindows();
+            closeApproved = true;
+            // An unsaved-discard decision can finish synchronously, while WPF is still in Closing.
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => { if (!isClosed) Close(); }));
         }
         catch (Exception error) { Report("終了処理に失敗しました", error); }
         finally { documentBusy = false; }
+    }
+    private void FlushActiveEditor()
+    {
+        if (presentation is not null) presentation.FlushEditor();
+        else Editor.Flush();
+    }
+    private void CloseAuxiliaryWindows()
+    {
+        autosave.Stop(); thumbnails.Stop();
+        hotkeys?.Dispose(); hotkeys = null;
+        desktopSession?.Dispose(); desktopSession = null;
+        presentation?.Close(); annotation?.Close();
     }
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
@@ -255,13 +292,15 @@ public partial class MainWindow : Window
     private async void Capture_Click(object sender, RoutedEventArgs e) => await BeginCaptureAsync(false);
     private async void HotkeyPressed(int index)
     {
+        if (isShuttingDown || isClosed) return;
+        if (desktopSession is not null && index is 0 or 3) { await desktopSession.ResumeAsync(); return; }
         if (index == 0 || index == 1) await BeginCaptureAsync(index == 1);
         else if (index == 2) { annotation?.Close(); ShowNotebook(); }
         else if (index == 3) Present_Click(this, new());
     }
     private async Task BeginCaptureAsync(bool immediate)
     {
-        if (capturing || documentBusy || presentation is not null) return;
+        if (isShuttingDown || isClosed || capturing || documentBusy || presentation is not null) return;
         if (annotation is not null) { annotation.Activate(); return; }
         capturing = true; var wasVisible = IsVisible; var previousState = WindowState;
         var returnWindow = IntPtr.Zero;
@@ -270,8 +309,10 @@ public partial class MainWindow : Window
         try
         {
             Editor.Flush(); Hide(); await Task.Delay(180);
+            if (isShuttingDown || isClosed) return;
             returnWindow = DisplayService.GetForegroundWindow();
             var bitmap = await Task.Run(() => DisplayService.Capture(display));
+            if (isShuttingDown || isClosed) return;
             if (immediate)
             {
                 vm.ImportCapture(NoteEditor.EncodePng(bitmap), bitmap.PixelWidth, bitmap.PixelHeight, [], true, false);
@@ -280,6 +321,14 @@ public partial class MainWindow : Window
             else
             {
                 annotation = new ScreenAnnotationWindow(bitmap);
+                var captureWindow = annotation;
+                captureWindow.DesktopOperationRequested += () => BeginDesktopInteraction(captureWindow, display,
+                    captureWindow.CreateDesktopInk(), async target =>
+                    {
+                        returnWindow = DisplayService.GetForegroundWindow();
+                        var updated = await Task.Run(() => DisplayService.Capture(target));
+                        if (!isShuttingDown && !isClosed && annotation == captureWindow) captureWindow.UpdateCapture(updated);
+                    }, "書き込みへ戻る  Ctrl+Alt+1", returnWindow);
                 annotation.SendRequested += transfer =>
                 {
                     var previous=vm.CurrentPage!.Objects.Select(o=>o.Id).ToHashSet();
@@ -296,6 +345,8 @@ public partial class MainWindow : Window
                 annotation.Closed += (_, _) =>
                 {
                     annotation = null;
+                    desktopSession?.Dispose(); desktopSession = null;
+                    if (isShuttingDown || isClosed) return;
                     if (wasVisible)
                     {
                         // Esc should resume the teaching application rather than activate the notebook.
@@ -317,7 +368,7 @@ public partial class MainWindow : Window
     }
     private void Copy_Click(object sender,RoutedEventArgs e)
     {
-        try { Editor.Flush(); CanvasClipboard.Copy(CanvasClipboard.Selection(vm.Notebook,Editor.GetSelectedObjects())); Status.Text="選択アイテムをコピーしました。Ctrl+Vで貼り付けできます。"; }
+        try { CanvasClipboard.CopyFromEditor(Editor,vm.Notebook,vm.CurrentPage!); Status.Text="選択内容をコピーしました。Ctrl+Vで貼り付けできます。"; }
         catch(Exception error) { Report("コピーできません",error); }
     }
     private void Paste_Click(object sender,RoutedEventArgs e)
@@ -358,10 +409,31 @@ public partial class MainWindow : Window
         try
         {
             Editor.Flush(); var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.PresentationDisplay) ?? DisplayService.AtCursor();
-            presentation = new PresentationWindow(vm); presentation.Closed += (_, _) => { presentation = null; RenderCurrentPage(); };
+            presentation = new PresentationWindow(vm);
+            var fullScreen = presentation;
+            fullScreen.DesktopOperationRequested += () => BeginDesktopInteraction(fullScreen,display,null,null,"ノート全画面へ戻る  Ctrl+Alt+4",IntPtr.Zero);
+            presentation.Closed += (_, _) =>
+            {
+                presentation = null; desktopSession?.Dispose(); desktopSession = null;
+                if (!isShuttingDown && !isClosed) RenderCurrentPage();
+            };
             presentation.Show(); DisplayService.PlaceWindow(presentation, display); presentation.Activate();
         }
         catch (Exception error) { presentation?.Close(); Report("投影を開始できません", error); }
+    }
+    private void BeginDesktopInteraction(Window window, DisplayInfo display, BitmapSource? ink,
+        Func<DisplayInfo, Task>? refresh, string resumeLabel, IntPtr previousApplication)
+    {
+        if (isShuttingDown || isClosed || desktopSession is not null) return;
+        var session = new DesktopInteractionSession(window,display,ink,refresh,resumeLabel);
+        desktopSession = session;
+        session.Finished += () => { if (desktopSession == session) desktopSession = null; };
+        try { session.Start(previousApplication); }
+        catch(Exception error)
+        {
+            session.Dispose();
+            if (!isShuttingDown && !isClosed) { window.Show(); window.Activate(); Report("PC操作へ切り替えられません",error); }
+        }
     }
     private async void Settings_Click(object sender, RoutedEventArgs e)
     {
@@ -427,5 +499,11 @@ public partial class MainWindow : Window
             foreach (var descendant in Descendants<T>(child)) yield return descendant;
         }
     }
-    private void Report(string operation, Exception error) { Status.Text = operation + ": " + error.Message; MessageBox.Show(this, operation + "\n\n" + error.Message, "ClassInk", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    private void Report(string operation, Exception error)
+    {
+        if (errorReporter is not null) { errorReporter(operation, error); return; }
+        if (isClosed) return;
+        Status.Text = operation + ": " + error.Message;
+        MessageBox.Show(this, operation + "\n\n" + error.Message, "ClassInk", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
 }

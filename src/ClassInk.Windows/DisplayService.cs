@@ -51,9 +51,32 @@ public static class DisplayService
     {
         if (handle != IntPtr.Zero && IsWindow(handle)) SetForegroundWindow(handle);
     }
+    public static void EnableInputPassthrough(Window window)
+    {
+        if (!window.AllowsTransparency) throw new InvalidOperationException("透過ウィンドウのみ入力透過にできます。");
+        var handle = new WindowInteropHelper(window).Handle;
+        var style = GetWindowLongPtr(handle, -20).ToInt64();
+        Marshal.SetLastPInvokeError(0);
+        var previous = SetWindowLongPtr(handle, -20, new IntPtr(style | 0x00080000L | 0x00000020L | 0x08000000L));
+        if (previous == IntPtr.Zero && Marshal.GetLastPInvokeError() != 0) throw new Win32Exception(Marshal.GetLastPInvokeError());
+    }
+    public static bool HasInputPassthrough(Window window)
+    {
+        var style = GetWindowLongPtr(new WindowInteropHelper(window).Handle, -20).ToInt64();
+        return (style & 0x08080020L) == 0x08080020L;
+    }
+    public static void PlaceControls(Window window, DisplayInfo display)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        // Move onto the target monitor first so WPF obtains that monitor's DPI.
+        if (!SetWindowPos(handle, new IntPtr(-1), display.X + 20, display.Y + 20, 0, 0, 0x0041))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr handle);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)] private static extern IntPtr GetWindowLongPtr(IntPtr handle, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern IntPtr SetWindowLongPtr(IntPtr handle, int index, IntPtr value);
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X; public int Y; }
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);

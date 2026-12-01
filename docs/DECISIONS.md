@@ -1,5 +1,12 @@
 # 設計判断
 
+## 2026-12-01 — 安全な終了とPC操作への切替
+
+- 「保存しない」の応答と復旧削除が同期完了すると、Closingハンドラー内のCloseが再入して例外になる。終了の確定後にDispatcherへCloseを予約し、閉じる処理の間はキャプチャ・子ウィンドウの再表示を抑止する。[WPF Window.Closing](https://learn.microsoft.com/en-us/dotnet/api/system.windows.window.closing)を参照。
+- 書き込み時は既存の静止画編集を維持し、PC操作時だけ元の画面を隠して注釈の透明画像を表示する。レイヤーウィンドウへWS_EX_TRANSPARENTとWS_EX_NOACTIVATEを付与して入力を下のアプリへ渡す。[Windowsのレイヤーウィンドウ](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)を参照。OS設定変更や管理者権限は不要。
+- 復帰時は操作パネルと注釈層を隠してから背景を再取得する。注釈のオブジェクト情報は元のエディターへ残すため、復帰後も編集可能。下のアプリのスクロールを注釈へ追従させる機能は含めない。
+- 右クリックメニューはNoteEditorの共通機能とし、各画面が既存のコピー・貼り付け・履歴処理を接続する。終了・PC操作など画面固有の項目だけ追加する。依存関係や保存形式は変更しない。
+
 ## 2026-12-01 — 範囲コピー・画像編集とGitHub管理
 
 - 利用者の指示により `tatsukichiba/ClassInk` に非公開リポジトリを作成。ソースをコミット・pushし、GitHub ActionsでWindowsビルドと通常テストを実行する。ノートとキャプチャ生成物は含めない。

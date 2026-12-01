@@ -19,6 +19,7 @@ public sealed class PresentationWindow : Window
     private readonly Path spotlight = new() { Fill = new SolidColorBrush(Color.FromArgb(195,0,0,0)), Visibility = Visibility.Collapsed };
     private bool laserOn;
     private bool spotOn;
+    public event Action? DesktopOperationRequested;
     public PresentationWindow(NotebookViewModel viewModel)
     {
         vm = viewModel; Title = "ClassInk — ノート全画面"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; Topmost = true;
@@ -32,8 +33,21 @@ public sealed class PresentationWindow : Window
         Button("レーザー L", () => { laserOn = !laserOn; laser.Visibility = laserOn ? Visibility.Visible : Visibility.Collapsed; });
         Button("スポット S", () => { spotOn = !spotOn; spotlight.Visibility = spotOn ? Visibility.Visible : Visibility.Collapsed; });
         Button("暗転 B", ToggleBlackout); Button("終了 Esc", Close);
+        Button("PCを操作 F4", () => DesktopOperationRequested?.Invoke());
         Button("隠す Tab", () => tools.Visibility = Visibility.Collapsed);
         editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+        editor.CopyRequested += () => Safe(() => CanvasClipboard.CopyFromEditor(editor, vm.Notebook, vm.CurrentPage!));
+        editor.PasteRequested += () => Safe(() => { if (CanvasClipboard.Read() is { } content) editor.SelectObjects(vm.PasteObjects(content)); });
+        editor.AddContextAction("PCを操作", () => DesktopOperationRequested?.Invoke());
+        editor.UndoRequested += vm.Undo; editor.RedoRequested += vm.Redo;
+        editor.ImageCropRequested += (id,region) => Safe(() =>
+        {
+            editor.Flush();
+            var image=vm.CurrentPage!.Objects.OfType<ClassInk.Core.ImageObject>().Single(o=>o.Id==id);
+            var crop=CanvasRegions.CropImage(image,vm.Notebook.Assets[image.AssetId],region);
+            vm.CropImage(id,crop.Bytes,crop.Bounds.X,crop.Bounds.Y,crop.Bounds.Width,crop.Bounds.Height);
+            editor.SelectObjects([id]);
+        });
         vm.PageChanging += editor.Flush;
         vm.RenderRequested += Render;
         Loaded += (_, _) => Render(); SizeChanged += (_, _) => editor.FitPage();
@@ -48,6 +62,7 @@ public sealed class PresentationWindow : Window
         {
             if (e.Key == Key.Escape) Close();
             else if (editor.IsEditingText) return;
+            else if (e.Key==Key.F4 && Keyboard.Modifiers==ModifierKeys.None) DesktopOperationRequested?.Invoke();
             else if (e.Key == Key.Tab) tools.Visibility = tools.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
             else if (e.Key == Key.T && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Text;
             else if (e.Key == Key.P && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Pen;
@@ -64,10 +79,16 @@ public sealed class PresentationWindow : Window
         };
     }
     private void ToggleBlackout() => shade.Visibility = shade.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    public void FlushEditor() => editor.Flush();
     private void Move(int delta)
     {
         editor.Flush(); var index = vm.Pages.IndexOf(vm.CurrentPage!) + delta;
         if (index >= 0 && index < vm.Pages.Count) vm.CurrentPage = vm.Pages[index];
     }
     private void Render() { editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); editor.FitPage(); }
+    private void Safe(Action action)
+    {
+        try { action(); }
+        catch(Exception error) { MessageBox.Show(this,error.Message,"ClassInk",MessageBoxButton.OK,MessageBoxImage.Warning); }
+    }
 }

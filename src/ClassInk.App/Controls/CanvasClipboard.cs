@@ -43,6 +43,16 @@ public static class CanvasClipboard
         var png=NoteEditor.EncodePng(NoteEditor.Render(notebook.Pages[0],notebook.Assets,96));
         ClipboardService.Write(png,Format,Serialize(notebook));
     }
+    public static void CopyFromEditor(NoteEditor editor, Notebook notebook, NotebookPage page)
+    {
+        editor.Flush();
+        if (editor.SelectedRegion is { Width: >= 2, Height: >= 2 } region)
+        {
+            var bitmap = CanvasRegions.Crop(NoteEditor.Render(page, notebook.Assets, 96), region, new Rect(0, 0, page.Width, page.Height));
+            Copy(Image(NoteEditor.EncodePng(bitmap), bitmap.PixelWidth, bitmap.PixelHeight));
+        }
+        else Copy(Selection(notebook, editor.GetSelectedObjects()));
+    }
     public static Notebook? Read()
     {
         var content=ClipboardService.Read(Format);

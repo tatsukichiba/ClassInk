@@ -4,6 +4,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest><AssemblyName>ClassInk</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="ClassInk.Tests" />
     <ProjectReference Include="../ClassInk.Core/ClassInk.Core.csproj" />
     <ProjectReference Include="../ClassInk.Infrastructure/ClassInk.Infrastructure.csproj" />
     <ProjectReference Include="../ClassInk.Windows/ClassInk.Windows.csproj" />

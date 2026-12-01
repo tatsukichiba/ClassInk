@@ -16,10 +16,11 @@ public sealed class ScreenAnnotationWindow : Window
 {
     private readonly NoteEditor editor = new() { WheelZoom=true, EdgeToEdge=true, Tool=EditorTool.Region, AllowBackgroundSelection=false };
     private readonly NotebookViewModel vm = new();
-    private readonly byte[] background;
+    private byte[] background;
     private readonly TextBlock status = new() { Foreground=Brushes.White, TextWrapping=TextWrapping.Wrap };
     private readonly DispatcherTimer hideTools = new() { Interval=TimeSpan.FromSeconds(4) };
     public event Action<CaptureTransfer>? SendRequested;
+    public event Action? DesktopOperationRequested;
     public bool StartZoomed { get; set; }
     public ScreenAnnotationWindow(BitmapSource capture)
     {
@@ -31,6 +32,7 @@ public sealed class ScreenAnnotationWindow : Window
         editor.PenColor="#E5484D"; editor.PenWidth=5; editor.UpdateTool();
         var tools=new TeachingToolbar(editor,true); root.Children.Add(tools);
         tools.Add("↶",vm.Undo); tools.Add("↷",vm.Redo); tools.Add("全体",editor.FitPage);
+        tools.Add("PCを操作 F4", () => DesktopOperationRequested?.Invoke(), "注釈を残して下のアプリを操作。Ctrl+Alt+1で書き込みへ戻る");
         var copy=tools.Add("コピー Ctrl+C",()=>Safe(CopySelection),"選択範囲をコピー。ノート画面でCtrl+Vして貼り付け");
         tools.Add("ノートへ",()=>Safe(()=> { if(editor.SelectedRegion.HasValue) SendSelection(); else Send(false,false); }),"選択範囲を現在ページへ。未選択なら画面全体を新規ページへ");
         var more=tools.Add("その他",()=> { }); var menu=new ContextMenu(); more.ContextMenu=menu;
@@ -62,6 +64,11 @@ public sealed class ScreenAnnotationWindow : Window
         editor.Ink.SelectionChanged+=(_,_)=>copy.IsEnabled=editor.SelectedRegion.HasValue || editor.GetSelectedObjects().Count>0;
         copy.IsEnabled=false;
         editor.ObjectsChanged+=objects=>vm.ReplaceObjects(objects); vm.PageChanging+=editor.Flush; vm.RenderRequested+=Render;
+        editor.CopyRequested += () => Safe(CopySelection);
+        editor.UndoRequested += vm.Undo; editor.RedoRequested += vm.Redo;
+        editor.AddContextAction("選択範囲をノートへ", () => Safe(SendSelection));
+        editor.AddContextAction("注釈を残してPCを操作", () => DesktopOperationRequested?.Invoke());
+        editor.AddContextAction("画面拡大を終了", Close);
         ContentRendered+=(_,_)=>
         {
             Render(); editor.FitPage();
@@ -77,6 +84,7 @@ public sealed class ScreenAnnotationWindow : Window
         {
             if(e.Key==Key.Escape) { Close(); e.Handled=true; }
             else if(editor.IsEditingText) return;
+            else if(e.Key==Key.F4 && Keyboard.Modifiers==ModifierKeys.None) { DesktopOperationRequested?.Invoke(); e.Handled=true; }
             else if(e.Key==Key.Tab) { if(tools.Visibility==Visibility.Visible) HideTools(); else ShowTools(); e.Handled=true; }
             else if(Keyboard.Modifiers==ModifierKeys.Control && e.Key==Key.C) { Safe(CopySelection); e.Handled=true; }
             else if(Keyboard.Modifiers==ModifierKeys.Control && e.Key==Key.Z) { vm.Undo(); e.Handled=true; }
@@ -90,6 +98,29 @@ public sealed class ScreenAnnotationWindow : Window
         };
     }
     private void Render()=>editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets);
+    internal BitmapSource CreateDesktopInk()
+    {
+        editor.Flush(); return NoteEditor.RenderAnnotations(vm.CurrentPage!, vm.Notebook.Assets);
+    }
+    internal void UpdateCapture(BitmapSource capture)
+    {
+        var page=vm.CurrentPage!;
+        if(page.Width!=capture.PixelWidth || page.Height!=capture.PixelHeight)
+        {
+            var fit=CoordinateTransform.Fit(page.Width,page.Height,capture.PixelWidth,capture.PixelHeight);
+            var objects=page.Objects.Where(o=>o is not ImageObject { IsBackground:true }).Select(o=>
+            {
+                var transformed=CoordinateTransform.Transform(o,fit.Scale,fit.X,fit.Y); transformed.Id=o.Id; return transformed;
+            }).ToList();
+            var image=page.Objects.OfType<ImageObject>().Single(o=>o.IsBackground);
+            image.Width=capture.PixelWidth; image.Height=capture.PixelHeight;
+            page.Objects=[image,..objects]; page.Width=capture.PixelWidth; page.Height=capture.PixelHeight;
+            vm.History.Clear();
+        }
+        background=NoteEditor.EncodePng(capture); vm.Notebook.Assets["screen.png"]=background;
+        Render(); editor.FitPage();
+        status.Text="画面を更新しました。F4でPC操作 / Ctrl+Alt+1で書き込みへ戻る。注釈は保持しています。";
+    }
     private void Send(bool flatten,bool current)
     {
         editor.Flush(); var page=vm.CurrentPage!;
