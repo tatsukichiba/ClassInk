@@ -1,0 +1,507 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Ink;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using ClassInk.Core;
+using InkStrokeModel = ClassInk.Core.InkStroke;
+using Path = System.Windows.Shapes.Path;
+
+namespace ClassInk.App.Controls;
+
+public enum EditorTool { Pen, Highlighter, Eraser, Select, Pan, Line, Arrow, Rectangle, Ellipse, Text }
+
+public sealed class NoteEditor : UserControl
+{
+    private static readonly Guid StrokeId = new("266f7955-f478-4c4c-8062-e04332621568");
+    public ScrollViewer Scroller { get; } = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, CanContentScroll = false };
+    public Grid Surface { get; } = new() { ClipToBounds = true };
+    public InkCanvas Ink { get; } = new() { Background = Brushes.Transparent, EditingModeInverted = InkCanvasEditingMode.EraseByStroke };
+    private readonly Canvas images = new() { IsHitTestVisible = false };
+    private readonly Border paper = new() { Margin = new Thickness(28), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+    private readonly ScaleTransform scale = new(1, 1);
+    private readonly Canvas textLayer = new();
+    private Border? textFrame;
+    private TextBox? textInput;
+    private FrameworkElement? textElement;
+    private TextObject? textDraft;
+    private bool newText;
+    private bool finishingText;
+    private NotebookPage? page;
+    private IReadOnlyDictionary<string, byte[]> assets = new Dictionary<string, byte[]>();
+    private bool loading;
+    private bool pendingCommit;
+    private Point? dragStart;
+    private Point? panStart;
+    private double panX, panY;
+    private ShapeObject? drawing;
+    private FrameworkElement? preview;
+    private FrameworkElement? movingElement;
+    private Point objectStart;
+    private Point objectPosition;
+    private EditorTool tool;
+    public EditorTool Tool
+    {
+        get => tool;
+        set { if (tool == value) return; CommitTextEditing(); tool = value; UpdateTool(); ToolChanged?.Invoke(value); }
+    }
+    public string PenColor { get; set; } = "#243246";
+    public double PenWidth { get; set; } = 3;
+    public bool WheelZoom { get; set; }
+    public bool EdgeToEdge
+    {
+        get => paper.Margin.Left == 0;
+        set
+        {
+            paper.Margin = new Thickness(value ? 0 : 28);
+            paper.HorizontalAlignment = value ? HorizontalAlignment.Left : HorizontalAlignment.Center;
+            paper.VerticalAlignment = value ? VerticalAlignment.Top : VerticalAlignment.Center;
+            Scroller.HorizontalScrollBarVisibility = value ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Auto;
+            Scroller.VerticalScrollBarVisibility = value ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Auto;
+        }
+    }
+    public bool IsEditingText => textInput is not null;
+    public double TextFontSize { get; private set; } = 32;
+    public double Zoom => scale.ScaleX;
+    public event Action<List<CanvasObject>>? ObjectsChanged;
+    public event Action<double>? ZoomChanged;
+    public event Action<EditorTool>? ToolChanged;
+    public event Action<double>? TextStyleChanged;
+    public NoteEditor()
+    {
+        Focusable = true;
+        Surface.Children.Add(images); Surface.Children.Add(Ink); Surface.Children.Add(textLayer);
+        paper.Child = Surface; paper.LayoutTransform = scale; Scroller.Content = paper; Content = Scroller;
+        Ink.StrokeCollected += (_, _) => QueueCommit();
+        Ink.Strokes.StrokesChanged += (_, _) => QueueCommit();
+        Ink.StrokeErased += (_, _) => QueueCommit();
+        Ink.SelectionMoved += (_, _) => QueueCommit(); Ink.SelectionResized += (_, _) => QueueCommit();
+        Ink.SelectionChanged += (_, _) =>
+        {
+            if (!IsEditingText && Ink.GetSelectedElements().OfType<FrameworkElement>().FirstOrDefault()?.Tag is TextObject text)
+            {
+                TextFontSize = text.FontSize; TextStyleChanged?.Invoke(TextFontSize);
+            }
+        };
+        Ink.PreviewMouseLeftButtonDown += OnDrawStart;
+        Ink.PreviewMouseMove += OnDrawMove;
+        Ink.PreviewMouseLeftButtonUp += OnDrawEnd;
+        Ink.LostMouseCapture += (_, _) => { if (drawing is not null) FinishShape(); if (movingElement is not null) FinishObjectMove(); };
+        PreviewMouseDown += OnPanStart; PreviewMouseMove += OnPanMove; PreviewMouseUp += OnPanEnd;
+        PreviewMouseWheel += OnWheel;
+        PreviewKeyDown += OnEditorKeyDown;
+        UpdateTool();
+    }
+    public void UpdateTool()
+    {
+        Ink.EditingMode = IsEditingText ? InkCanvasEditingMode.None : Tool switch { EditorTool.Pen or EditorTool.Highlighter => InkCanvasEditingMode.Ink, EditorTool.Eraser => InkCanvasEditingMode.EraseByStroke, EditorTool.Select => InkCanvasEditingMode.Select, _ => InkCanvasEditingMode.None };
+        Ink.DefaultDrawingAttributes = new DrawingAttributes { Color = (Color)ColorConverter.ConvertFromString(PenColor), Width = Tool == EditorTool.Highlighter ? PenWidth * 5 : PenWidth, Height = Tool == EditorTool.Highlighter ? PenWidth * 5 : PenWidth, IsHighlighter = Tool == EditorTool.Highlighter, FitToCurve = true, IgnorePressure = false };
+        Cursor = Tool == EditorTool.Pan ? Cursors.Hand : Cursors.Arrow;
+    }
+    public void LoadPage(NotebookPage value, IReadOnlyDictionary<string, byte[]> assetData)
+    {
+        // A history replay replaces the model; it must not commit an obsolete editing draft.
+        EndTextEditing(false);
+        loading = true;
+        try
+        {
+            page = value; assets = assetData;
+            Ink.Strokes.Clear(); Ink.Children.Clear(); images.Children.Clear();
+            Surface.Width = value.Width; Surface.Height = value.Height;
+            Ink.Width = value.Width; Ink.Height = value.Height;
+            Surface.Background = BackgroundBrush(value.Background);
+            foreach (var obj in value.Objects.OrderBy(o => o.ZIndex))
+            {
+                if (obj is InkStrokeModel ink) Ink.Strokes.Add(ToStroke(ink));
+                else
+                {
+                    var element = CreateElement(obj, assets);
+                    if (obj is ImageObject { IsBackground: true }) images.Children.Add(element);
+                    else Ink.Children.Add(element);
+                }
+            }
+        }
+        finally { loading = false; }
+    }
+    public List<CanvasObject> GetObjects()
+    {
+        var objects = images.Children.OfType<FrameworkElement>().Select(ElementModel).ToList();
+        objects.AddRange(Ink.Children.OfType<FrameworkElement>().Where(e => e != preview).Select(ElementModel));
+        var originals = page?.Objects.OfType<InkStrokeModel>().ToDictionary(o => o.Id) ?? [];
+        foreach (var stroke in Ink.Strokes)
+        {
+            var model = FromStroke(stroke);
+            // WPF normalizes color strings and computes bounds. Preserve unedited serialized data.
+            if (originals.TryGetValue(model.Id, out var original) && original.Thickness == model.Thickness && original.IsHighlighter == model.IsHighlighter
+                && (Color)ColorConverter.ConvertFromString(original.Color) == stroke.DrawingAttributes.Color && original.Points.SequenceEqual(model.Points))
+                objects.Add(ModelJson.Clone(original));
+            else objects.Add(model);
+        }
+        var order = page?.Objects.ToDictionary(o => o.Id, o => o.ZIndex) ?? [];
+        var next = order.Count == 0 ? 0 : order.Values.Max()+1;
+        foreach (var obj in objects) obj.ZIndex = order.TryGetValue(obj.Id, out var index) ? index : next++;
+        return objects.OrderBy(o => o.ZIndex).ToList();
+    }
+    private void QueueCommit()
+    {
+        if (loading || pendingCommit) return;
+        pendingCommit = true;
+        Dispatcher.BeginInvoke(() => { pendingCommit = false; if (!loading && page is not null) ObjectsChanged?.Invoke(GetObjects()); });
+    }
+    public void Flush() { CommitTextEditing(); if (page is not null) ObjectsChanged?.Invoke(GetObjects()); }
+    public void DeleteSelection()
+    {
+        if (IsEditingText) return;
+        foreach (var element in Ink.GetSelectedElements().ToList()) Ink.Children.Remove(element);
+        var strokes = Ink.GetSelectedStrokes(); if (strokes.Count > 0) Ink.Strokes.Remove(strokes);
+        QueueCommit();
+    }
+    public void ClearAnnotations()
+    {
+        CommitTextEditing();
+        Ink.Strokes.Clear(); Ink.Children.Clear(); QueueCommit();
+    }
+    public void SetZoom(double value)
+    {
+        value = Math.Clamp(value, .15, 6);
+        scale.ScaleX = value; scale.ScaleY = value; ZoomChanged?.Invoke(value);
+    }
+    public void FitPage()
+    {
+        if (page is null || Scroller.ActualWidth < 100) return;
+        Scroller.UpdateLayout();
+        var padding = EdgeToEdge ? 0 : 64;
+        SetZoom(Math.Min((Scroller.ViewportWidth - padding) / page.Width, (Scroller.ViewportHeight - padding) / page.Height));
+        Scroller.ScrollToHorizontalOffset(0); Scroller.ScrollToVerticalOffset(0);
+    }
+    public void ZoomAt(double value, Point viewportPoint)
+    {
+        // Translate through the actual layout, including centering, margins and DPI scaling.
+        var logicalPoint = Scroller.TranslatePoint(viewportPoint, Surface);
+        SetZoom(value); Scroller.UpdateLayout();
+        var projected = Surface.TranslatePoint(logicalPoint, Scroller);
+        Scroller.ScrollToHorizontalOffset(Scroller.HorizontalOffset + projected.X - viewportPoint.X);
+        Scroller.ScrollToVerticalOffset(Scroller.VerticalOffset + projected.Y - viewportPoint.Y);
+    }
+    private void OnWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (!WheelZoom && !Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) return;
+        if (IsEditingText) return;
+        ZoomAt(Zoom * (e.Delta > 0 ? 1.15 : 1 / 1.15), e.GetPosition(Scroller));
+        e.Handled = true;
+    }
+    private void OnPanStart(object sender, MouseButtonEventArgs e)
+    {
+        if (IsEditingText && textFrame is not null && !IsInside(e.OriginalSource as DependencyObject, textFrame)) CommitTextEditing();
+        if (e.ChangedButton != MouseButton.Middle && !(Tool == EditorTool.Pan && e.ChangedButton == MouseButton.Left)) return;
+        panStart = e.GetPosition(this); panX = Scroller.HorizontalOffset; panY = Scroller.VerticalOffset;
+        CaptureMouse(); e.Handled = true;
+    }
+    private void OnPanMove(object sender, MouseEventArgs e)
+    {
+        if (panStart is not { } start) return;
+        var point = e.GetPosition(this);
+        Scroller.ScrollToHorizontalOffset(panX + start.X - point.X); Scroller.ScrollToVerticalOffset(panY + start.Y - point.Y);
+        e.Handled = true;
+    }
+    private void OnPanEnd(object sender, MouseButtonEventArgs e)
+    {
+        if (panStart is null) return; panStart = null; ReleaseMouseCapture(); e.Handled = true;
+    }
+    private void OnDrawStart(object sender, MouseButtonEventArgs e)
+    {
+        var position = e.GetPosition(Ink);
+        if (Tool is EditorTool.Select or EditorTool.Text && e.ClickCount == 2)
+        {
+            var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => el.Tag is TextObject && new Rect(InkCanvas.GetLeft(el), InkCanvas.GetTop(el), el.Width, el.Height).Contains(position));
+            if (element is not null) { BeginTextEditing(element); e.Handled = true; return; }
+        }
+        if (Tool == EditorTool.Select)
+        {
+            var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => new Rect(InkCanvas.GetLeft(el),InkCanvas.GetTop(el),el.Width,el.Height).Contains(position));
+            if (element is not null)
+            {
+                var bounds = new Rect(InkCanvas.GetLeft(element),InkCanvas.GetTop(element),element.Width,element.Height);
+                var edge = 8/Zoom;
+                var atHandle = Ink.GetSelectedElements().Contains(element) &&
+                    (Math.Abs(position.X-bounds.Left)<edge || Math.Abs(position.X-bounds.Right)<edge || Math.Abs(position.Y-bounds.Top)<edge || Math.Abs(position.Y-bounds.Bottom)<edge);
+                if (!atHandle)
+                {
+                    Ink.Select(new StrokeCollection(), new[] { element });
+                    movingElement = element; objectStart = position; objectPosition = bounds.TopLeft;
+                    Ink.CaptureMouse(); e.Handled = true; return;
+                }
+            }
+        }
+        var hit = Ink.Children.OfType<FrameworkElement>().Reverse().FirstOrDefault(element =>
+            new Rect(InkCanvas.GetLeft(element), InkCanvas.GetTop(element), element.Width, element.Height).Contains(position));
+        if (Tool is EditorTool.Select or EditorTool.Text && hit?.Tag is TextObject && (Tool == EditorTool.Text || e.ClickCount == 2))
+        {
+            BeginTextEditing(hit); e.Handled = true; return;
+        }
+        if (Tool == EditorTool.Select && hit is not null && !Ink.GetSelectedElements().Contains(hit))
+        {
+            Ink.Select(new StrokeCollection(), new[] { hit });
+            if (hit.Tag is TextObject text) { TextFontSize = text.FontSize; TextStyleChanged?.Invoke(text.FontSize); }
+            e.Handled = true; return;
+        }
+        if (Tool == EditorTool.Text)
+        {
+            InsertText(position);
+            e.Handled = true; return;
+        }
+        if (Tool is not (EditorTool.Line or EditorTool.Arrow or EditorTool.Rectangle or EditorTool.Ellipse)) return;
+        dragStart = e.GetPosition(Ink); Ink.CaptureMouse();
+        drawing = new ShapeObject { X = dragStart.Value.X, Y = dragStart.Value.Y, Width = 1, Height = 1, Color = PenColor, Thickness = PenWidth,
+            Kind = Tool switch { EditorTool.Arrow => ShapeKind.Arrow, EditorTool.Rectangle => ShapeKind.Rectangle, EditorTool.Ellipse => ShapeKind.Ellipse, _ => ShapeKind.Line } };
+        preview = CreateElement(drawing, assets); Ink.Children.Add(preview); e.Handled = true;
+    }
+    private void OnDrawMove(object sender, MouseEventArgs e)
+    {
+        if (movingElement is not null)
+        {
+            var delta = e.GetPosition(Ink)-objectStart;
+            InkCanvas.SetLeft(movingElement,Math.Clamp(objectPosition.X+delta.X,0,Math.Max(0,Surface.Width-movingElement.Width)));
+            InkCanvas.SetTop(movingElement,Math.Clamp(objectPosition.Y+delta.Y,0,Math.Max(0,Surface.Height-movingElement.Height)));
+            e.Handled = true; return;
+        }
+        if (drawing is null || dragStart is not { } start) return;
+        var point = e.GetPosition(Ink);
+        drawing.X = Math.Min(start.X, point.X); drawing.Y = Math.Min(start.Y, point.Y);
+        drawing.Width = Math.Max(1, Math.Abs(point.X-start.X)); drawing.Height = Math.Max(1, Math.Abs(point.Y-start.Y));
+        drawing.ReverseX = point.X < start.X; drawing.ReverseY = point.Y < start.Y;
+        Ink.Children.Remove(preview!); preview = CreateElement(drawing, assets); Ink.Children.Add(preview); e.Handled = true;
+    }
+    private void OnDrawEnd(object sender, MouseButtonEventArgs e)
+    {
+        if (movingElement is not null) { FinishObjectMove(); Ink.ReleaseMouseCapture(); e.Handled = true; return; }
+        if (drawing is null) return; FinishShape(); Ink.ReleaseMouseCapture(); e.Handled = true;
+    }
+    private void FinishShape() { drawing = null; dragStart = null; preview = null; QueueCommit(); }
+    private void FinishObjectMove() { movingElement = null; QueueCommit(); }
+    public void InsertText(Point point)
+    {
+        CommitTextEditing();
+        var x = Math.Clamp(point.X, 0, Math.Max(0, Surface.Width - 120));
+        var y = Math.Clamp(point.Y, 0, Math.Max(0, Surface.Height - TextFontSize*1.6));
+        var model = new TextObject { X = x, Y = y, Width = Math.Min(480, Surface.Width-x), Height = TextFontSize*1.6, Color = PenColor, FontSize = TextFontSize };
+        var element = CreateElement(model, assets); Ink.Children.Add(element);
+        BeginTextEditing(element, true);
+    }
+    public void EditSelectedText()
+    {
+        if (Ink.GetSelectedElements().FirstOrDefault(e => e is FrameworkElement { Tag: TextObject }) is FrameworkElement element) BeginTextEditing(element);
+    }
+    private void BeginTextEditing(FrameworkElement element, bool isNew = false)
+    {
+        CommitTextEditing();
+        textElement = element; textDraft = (TextObject)ElementModel(element); newText = isNew;
+        tool = EditorTool.Select; Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+        element.Visibility = Visibility.Hidden;
+        textInput = new TextBox { Text = textDraft.Text, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            FontFamily = new FontFamily("Yu Gothic UI"), FontSize = textDraft.FontSize, Foreground = Brush(textDraft.Color),
+            Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
+            MinHeight = textDraft.Height, MaxHeight = Math.Max(textDraft.Height, Surface.Height-textDraft.Y),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxLength = 100000 };
+        textFrame = new Border { Child = textInput, Width = textDraft.Width, BorderBrush = Brushes.DodgerBlue, BorderThickness = new Thickness(1),
+            Background = new SolidColorBrush(Color.FromArgb(240,255,255,255)), Padding = new Thickness(0) };
+        Canvas.SetLeft(textFrame,textDraft.X); Canvas.SetTop(textFrame,textDraft.Y); textLayer.Children.Add(textFrame);
+        textInput.LostKeyboardFocus += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (IsEditingText && !textLayer.IsKeyboardFocusWithin) CommitTextEditing();
+        });
+        TextFontSize = textDraft.FontSize; UpdateTool(); ToolChanged?.Invoke(tool); TextStyleChanged?.Invoke(TextFontSize);
+        textInput.Focus(); textInput.CaretIndex = textInput.Text.Length;
+    }
+    public void CommitTextEditing() => EndTextEditing(true);
+    public void CancelTextEditing() => EndTextEditing(false);
+    private void EndTextEditing(bool commit)
+    {
+        if (textInput is null || textDraft is null || textElement is null || finishingText) return;
+        finishingText = true;
+        try
+        {
+            var element = textElement;
+            if (commit)
+            {
+                textDraft.Text = textInput.Text;
+                textDraft.Height = Math.Max(textDraft.FontSize*1.6, Math.Max(textInput.ActualHeight, textInput.DesiredSize.Height));
+                Ink.Children.Remove(element);
+                if (!string.IsNullOrWhiteSpace(textDraft.Text))
+                {
+                    element = CreateElement(textDraft, assets); Ink.Children.Add(element);
+                }
+            }
+            else if (newText) Ink.Children.Remove(element);
+            else element.Visibility = Visibility.Visible;
+            textLayer.Children.Clear(); textFrame = null; textInput = null; textDraft = null; textElement = null;
+            UpdateTool();
+            if (commit)
+            {
+                if (Ink.Children.Contains(element)) Ink.Select(new StrokeCollection(), new[] { element });
+                if (!loading && page is not null) ObjectsChanged?.Invoke(GetObjects());
+            }
+        }
+        finally { finishingText = false; }
+    }
+    public void ApplyTextFontSize(double size)
+    {
+        if (!double.IsFinite(size) || size is < 12 or > 144) return;
+        TextFontSize = size;
+        if (textInput is not null && textDraft is not null) { textDraft.FontSize = size; textInput.FontSize = size; textInput.MinHeight = size*1.6; }
+        else
+        {
+            foreach (var element in Ink.GetSelectedElements().OfType<TextBlock>())
+            {
+                var model = (TextObject)ElementModel(element); model.FontSize = size;
+                element.FontSize = size; element.Height = Math.Max(element.Height, size*1.6); element.Tag = model;
+            }
+            QueueCommit();
+        }
+        TextStyleChanged?.Invoke(size);
+    }
+    public void ApplyColor(string color)
+    {
+        var brush = Brush(color); PenColor = color; UpdateTool();
+        if (textInput is not null && textDraft is not null) { textDraft.Color = color; textInput.Foreground = brush; }
+        else
+        {
+            foreach (var element in Ink.GetSelectedElements().OfType<FrameworkElement>())
+            {
+                var model = ElementModel(element);
+                if (model is TextObject text && element is TextBlock label) { text.Color = color; label.Foreground = brush; element.Tag = text; }
+                else if (model is ShapeObject shape && element is Shape drawingShape) { shape.Color = color; drawingShape.Stroke = brush; element.Tag = shape; }
+            }
+            foreach (var stroke in Ink.GetSelectedStrokes()) stroke.DrawingAttributes.Color = ((SolidColorBrush)brush).Color;
+            QueueCommit();
+        }
+    }
+    public void DuplicateSelection()
+    {
+        if (IsEditingText) return;
+        var selected = Ink.GetSelectedElements().OfType<FrameworkElement>().Select(ElementModel).ToList();
+        selected.AddRange(Ink.GetSelectedStrokes().Select(FromStroke));
+        var elements = new List<UIElement>(); var strokes = new StrokeCollection();
+        foreach (var source in selected)
+        {
+            var copy = CoordinateTransform.Transform(source, 1, 24, 24);
+            if (copy is InkStrokeModel ink) { var stroke = ToStroke(ink); Ink.Strokes.Add(stroke); strokes.Add(stroke); }
+            else { var element = CreateElement(copy, assets); Ink.Children.Add(element); elements.Add(element); }
+        }
+        Ink.Select(strokes, elements); QueueCommit();
+    }
+    private void OnEditorKeyDown(object sender, KeyEventArgs e)
+    {
+        if (IsEditingText)
+        {
+            if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z) { textInput!.Undo(); e.Handled = true; return; }
+            if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Y) { textInput!.Redo(); e.Handled = true; return; }
+            if (e.Key == Key.Escape || (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))) { CommitTextEditing(); Ink.Focus(); e.Handled = true; }
+            return;
+        }
+        if (e.Key == Key.Delete) { DeleteSelection(); e.Handled = true; }
+        else if (e.Key == Key.F2) { EditSelectedText(); e.Handled = true; }
+        else if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.Control) { DuplicateSelection(); e.Handled = true; }
+        else if (e.Key == Key.Escape) { Ink.Select(new StrokeCollection(), Array.Empty<UIElement>()); Tool = EditorTool.Select; e.Handled = true; }
+    }
+    private static bool IsInside(DependencyObject? source, DependencyObject ancestor)
+    {
+        while (source is not null) { if (source == ancestor) return true; source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source); }
+        return false;
+    }
+    public static Stroke ToStroke(InkStrokeModel model)
+    {
+        var points = new StylusPointCollection(model.Points.Select(p => new StylusPoint(p.X, p.Y, p.Pressure)));
+        var stroke = new Stroke(points, new DrawingAttributes { Color = (Color)ColorConverter.ConvertFromString(model.Color), Width = model.Thickness, Height = model.Thickness, IsHighlighter = model.IsHighlighter, FitToCurve = true });
+        stroke.AddPropertyData(StrokeId, model.Id.ToString()); return stroke;
+    }
+    public static InkStrokeModel FromStroke(Stroke stroke)
+    {
+        if (!stroke.ContainsPropertyData(StrokeId)) stroke.AddPropertyData(StrokeId, Guid.NewGuid().ToString());
+        var bounds = stroke.GetBounds();
+        return new InkStrokeModel { Id = Guid.Parse((string)stroke.GetPropertyData(StrokeId)), X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height,
+            Color = stroke.DrawingAttributes.Color.ToString(), Thickness = stroke.DrawingAttributes.Width, IsHighlighter = stroke.DrawingAttributes.IsHighlighter,
+            Points = stroke.StylusPoints.Select(p => new InkPoint(p.X, p.Y, p.PressureFactor)).ToList() };
+    }
+    private static CanvasObject ElementModel(FrameworkElement element)
+    {
+        var obj = ModelJson.Clone((CanvasObject)element.Tag);
+        obj.X = InkCanvas.GetLeft(element); obj.Y = InkCanvas.GetTop(element);
+        if (double.IsNaN(obj.X)) obj.X = Canvas.GetLeft(element);
+        if (double.IsNaN(obj.Y)) obj.Y = Canvas.GetTop(element);
+        obj.Width = element.Width; obj.Height = element.Height;
+        return obj;
+    }
+    public static BitmapImage Decode(byte[] bytes)
+    {
+        using var stream = new System.IO.MemoryStream(bytes);
+        var image = new BitmapImage(); image.BeginInit(); image.CacheOption = BitmapCacheOption.OnLoad; image.StreamSource = stream;
+        image.EndInit(); image.Freeze();
+        if ((long)image.PixelWidth * image.PixelHeight > 64000000) throw new InvalidOperationException("画像が大きすぎます（上限6400万画素）。");
+        return image;
+    }
+    private static FrameworkElement CreateElement(CanvasObject obj, IReadOnlyDictionary<string, byte[]> assets)
+    {
+        FrameworkElement element = obj switch
+        {
+            ImageObject image => new Image { Source = Decode(assets[image.AssetId]), Stretch = Stretch.Fill },
+            TextObject text => new TextBlock { Text = text.Text, Foreground = Brush(text.Color), FontSize = text.FontSize, FontFamily = new FontFamily("Yu Gothic UI"), TextWrapping = TextWrapping.Wrap },
+            ShapeObject shape => MakeShape(shape),
+            _ => throw new NotSupportedException()
+        };
+        element.Width = Math.Max(1, obj.Width); element.Height = Math.Max(1, obj.Height); element.Tag = obj;
+        InkCanvas.SetLeft(element, obj.X); InkCanvas.SetTop(element, obj.Y); Canvas.SetLeft(element, obj.X); Canvas.SetTop(element, obj.Y);
+        return element;
+    }
+    private static Shape MakeShape(ShapeObject shape)
+    {
+        Shape result;
+        if (shape.Kind == ShapeKind.Rectangle) result = new Rectangle();
+        else if (shape.Kind == ShapeKind.Ellipse) result = new Ellipse();
+        else
+        {
+            var start = new Point(shape.ReverseX ? shape.Width : 0, shape.ReverseY ? shape.Height : 0);
+            var end = new Point(shape.ReverseX ? 0 : shape.Width, shape.ReverseY ? 0 : shape.Height);
+            var geometry = new StreamGeometry();
+            using (var ctx = geometry.Open())
+            {
+                ctx.BeginFigure(start, false, false); ctx.LineTo(end, true, false);
+                if (shape.Kind == ShapeKind.Arrow)
+                {
+                    var vector = start-end; vector.Normalize(); var normal = new Vector(-vector.Y, vector.X); var length = Math.Min(22, (start-end).Length*.4);
+                    ctx.BeginFigure(end + vector*length + normal*length*.5, false, false); ctx.LineTo(end, true, false); ctx.LineTo(end + vector*length - normal*length*.5, true, false);
+                }
+            }
+            result = new Path { Data = geometry, Stretch = Stretch.Fill };
+        }
+        result.Stroke = Brush(shape.Color); result.StrokeThickness = shape.Thickness; result.Fill = Brushes.Transparent;
+        return result;
+    }
+    private static Brush Brush(string color) => new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
+    private static Brush BackgroundBrush(BackgroundKind kind)
+    {
+        if (kind == BackgroundKind.Blank) return Brushes.White;
+        var group = new DrawingGroup(); var line = new Pen(new SolidColorBrush(Color.FromRgb(224, 232, 239)), .7);
+        group.Children.Add(new GeometryDrawing(Brushes.White, null, new RectangleGeometry(new Rect(0, 0, 28, 28))));
+        if (kind == BackgroundKind.Dots) group.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromRgb(195, 209, 220)), null, new EllipseGeometry(new Point(14, 14), 1, 1)));
+        else
+        {
+            group.Children.Add(new GeometryDrawing(null, line, new LineGeometry(new Point(0, 28), new Point(28, 28))));
+            if (kind == BackgroundKind.Grid) group.Children.Add(new GeometryDrawing(null, line, new LineGeometry(new Point(28, 0), new Point(28, 28))));
+        }
+        return new DrawingBrush(group) { TileMode = TileMode.Tile, Viewport = new Rect(0,0,28,28), ViewportUnits = BrushMappingMode.Absolute };
+    }
+    public static BitmapSource Render(NotebookPage page, IReadOnlyDictionary<string, byte[]> assets, double dpi = 144)
+    {
+        var editor = new NoteEditor(); editor.LoadPage(page, assets);
+        editor.Surface.Measure(new Size(page.Width, page.Height)); editor.Surface.Arrange(new Rect(0, 0, page.Width, page.Height)); editor.Surface.UpdateLayout();
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(page.Width*dpi/96), (int)Math.Ceiling(page.Height*dpi/96), dpi, dpi, PixelFormats.Pbgra32);
+        bitmap.Render(editor.Surface); bitmap.Freeze(); return bitmap;
+    }
+    public static byte[] EncodePng(BitmapSource image)
+    {
+        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image)); using var stream = new System.IO.MemoryStream(); encoder.Save(stream); return stream.ToArray();
+    }
+}

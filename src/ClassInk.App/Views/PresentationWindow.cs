@@ -1,0 +1,73 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using ClassInk.App.Controls;
+using ClassInk.App.ViewModels;
+
+namespace ClassInk.App.Views;
+
+public sealed class PresentationWindow : Window
+{
+    private readonly NotebookViewModel vm;
+    private readonly NoteEditor editor = new() { WheelZoom = true, EdgeToEdge = true };
+    private readonly Grid root = new();
+    private readonly Grid shade = new() { Background = Brushes.Black, Visibility = Visibility.Collapsed };
+    private readonly Ellipse laser = new() { Width = 16, Height = 16, Fill = Brushes.Red, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private readonly Canvas effects = new() { IsHitTestVisible = false };
+    private readonly Path spotlight = new() { Fill = new SolidColorBrush(Color.FromArgb(195,0,0,0)), Visibility = Visibility.Collapsed };
+    private bool laserOn;
+    private bool spotOn;
+    public PresentationWindow(NotebookViewModel viewModel)
+    {
+        vm = viewModel; Title = "ClassInk — 投影"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; Topmost = true;
+        Content = root;
+        root.Children.Add(editor); root.Children.Add(shade); root.Children.Add(effects);
+        effects.Children.Add(spotlight); effects.Children.Add(laser);
+        var tools = new TeachingToolbar(editor); root.Children.Add(tools);
+        void Button(string label, Action action) => tools.Add(label, action);
+        Button("← 前", () => Move(-1)); Button("次 →", () => Move(1));
+        Button("↶", vm.Undo); Button("↷", vm.Redo); Button("全体", editor.FitPage);
+        Button("レーザー L", () => { laserOn = !laserOn; laser.Visibility = laserOn ? Visibility.Visible : Visibility.Collapsed; });
+        Button("スポット S", () => { spotOn = !spotOn; spotlight.Visibility = spotOn ? Visibility.Visible : Visibility.Collapsed; });
+        Button("暗転 B", ToggleBlackout); Button("終了 Esc", Close);
+        Button("隠す Tab", () => tools.Visibility = Visibility.Collapsed);
+        editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+        vm.PageChanging += editor.Flush;
+        vm.RenderRequested += Render;
+        Loaded += (_, _) => Render(); SizeChanged += (_, _) => editor.FitPage();
+        Closed += (_, _) => { editor.Flush(); vm.RenderRequested -= Render; vm.PageChanging -= editor.Flush; };
+        PreviewMouseMove += (_, e) =>
+        {
+            var p = e.GetPosition(effects); Canvas.SetLeft(laser,p.X-8); Canvas.SetTop(laser,p.Y-8);
+            if (spotOn) spotlight.Data = new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(new Rect(0,0,ActualWidth,ActualHeight)), new EllipseGeometry(p,110,110));
+        };
+        shade.MouseDown += (_, _) => ToggleBlackout();
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) Close();
+            else if (editor.IsEditingText) return;
+            else if (e.Key == Key.Tab) tools.Visibility = tools.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            else if (e.Key == Key.T && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Text;
+            else if (e.Key == Key.P && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Pen;
+            else if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Select;
+            else if (e.Key is Key.Right or Key.PageDown) Move(1);
+            else if (e.Key is Key.Left or Key.PageUp) Move(-1);
+            else if (e.Key == Key.B) ToggleBlackout();
+            else if (e.Key == Key.L) { laserOn = !laserOn; laser.Visibility = laserOn ? Visibility.Visible : Visibility.Collapsed; }
+            else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.None) { spotOn = !spotOn; spotlight.Visibility = spotOn ? Visibility.Visible : Visibility.Collapsed; }
+            else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z) vm.Undo();
+            else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Y) vm.Redo();
+            else return;
+            e.Handled = true;
+        };
+    }
+    private void ToggleBlackout() => shade.Visibility = shade.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    private void Move(int delta)
+    {
+        editor.Flush(); var index = vm.Pages.IndexOf(vm.CurrentPage!) + delta;
+        if (index >= 0 && index < vm.Pages.Count) vm.CurrentPage = vm.Pages[index];
+    }
+    private void Render() { editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); editor.FitPage(); }
+}

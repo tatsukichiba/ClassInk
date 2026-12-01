@@ -1,0 +1,44 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using ClassInk.App.Controls;
+using ClassInk.App.ViewModels;
+using ClassInk.App.Views;
+using ClassInk.Core;
+
+namespace ClassInk.Tests;
+
+// An isolated, disposable editor session; no user settings, notes, autosave or global keys are touched.
+internal sealed class InteractionPreviewWindow : Window
+{
+    public InteractionPreviewWindow(Notebook notebook)
+    {
+        Title = "ClassInk — 操作検証（ユーザーノートとは独立）"; Width = 1250; Height = 820;
+        var vm = new NotebookViewModel(); vm.Reset(notebook);
+        var editor = new NoteEditor { Tool = EditorTool.Select };
+        var root = new DockPanel(); Content = root;
+        var tools = new WrapPanel(); DockPanel.SetDock(tools,Dock.Top); root.Children.Add(tools);
+        var status = new TextBlock { Margin = new Thickness(14) }; DockPanel.SetDock(status,Dock.Bottom); root.Children.Add(status); root.Children.Add(editor);
+        PresentationWindow? projection = null;
+        void Button(string label, Action action) { var button = new Button { Content = label }; button.Click += (_,_)=>action(); tools.Children.Add(button); }
+        Button("選択",()=>editor.Tool=EditorTool.Select); Button("文字",()=>editor.Tool=EditorTool.Text); Button("ペン",()=>editor.Tool=EditorTool.Pen);
+        Button("文字56",()=>editor.ApplyTextFontSize(56)); Button("赤",()=>editor.ApplyColor("#E5484D")); Button("Undo",vm.Undo); Button("Redo",vm.Redo);
+        Button("画面注釈を確認",()=>
+        {
+            editor.Flush();
+            var screen = new ScreenAnnotationWindow(NoteEditor.Render(vm.CurrentPage!,vm.Notebook.Assets,96)) { WindowState=WindowState.Maximized };
+            screen.SendRequested += transfer => { vm.ImportCapture(transfer.Background,transfer.Width,transfer.Height,transfer.Annotations,transfer.NewPage,transfer.Flattened); screen.Close(); };
+            screen.Show();
+        });
+        Button("投影を確認",()=>
+        {
+            editor.Flush(); projection = new PresentationWindow(vm) { WindowState=WindowState.Maximized };
+            projection.Closed += (_,_)=> { projection=null; editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); }; projection.Show();
+        });
+        editor.ObjectsChanged += objects=>vm.ReplaceObjects(objects);
+        vm.PageChanging += ()=> { if (projection is null) editor.Flush(); };
+        vm.RenderRequested += ()=>editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets);
+        vm.Edited += ()=>status.Text=$"{vm.CurrentPage!.Objects.Count} オブジェクト · 直接入力 → Ctrl+Enterで確定 → ダブルクリックで再編集 → 選択枠で移動・サイズ変更";
+        Loaded += (_,_)=> { editor.LoadPage(vm.CurrentPage!,vm.Notebook.Assets); editor.FitPage(); };
+    }
+}

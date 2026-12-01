@@ -1,0 +1,376 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using ClassInk.App.Controls;
+using ClassInk.App.ViewModels;
+using ClassInk.App.Views;
+using ClassInk.Core;
+using ClassInk.Infrastructure;
+using ClassInk.Windows;
+using Microsoft.Win32;
+
+namespace ClassInk.App;
+
+public partial class MainWindow : Window
+{
+    private readonly NotebookViewModel vm = new();
+    private readonly NotebookStore store = new();
+    private readonly SemaphoreSlim ioGate = new(1,1);
+    private readonly DispatcherTimer autosave = new() { Interval = TimeSpan.FromSeconds(30) };
+    private readonly DispatcherTimer thumbnails = new() { Interval = TimeSpan.FromMilliseconds(600) };
+    private ApplicationSettings settings = new();
+    private HotkeyService? hotkeys;
+    private ScreenAnnotationWindow? annotation;
+    private PresentationWindow? presentation;
+    private bool synchronizing;
+    private bool documentBusy;
+    private bool closeApproved;
+    private bool capturing;
+    private long recoveryRevision = -1;
+    public MainWindow()
+    {
+        InitializeComponent(); DataContext = vm;
+        vm.RenderRequested += RenderCurrentPage;
+        vm.PageChanging += () => { if (presentation is null) Editor.Flush(); };
+        vm.Edited += () => { thumbnails.Stop(); thumbnails.Start(); };
+        Editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+        Editor.ToolChanged += tool =>
+        {
+            foreach (var button in Descendants<RadioButton>(this))
+                if (button.Tag is string name && Enum.TryParse<EditorTool>(name, out var value)) button.IsChecked = value == tool;
+        };
+        Editor.TextStyleChanged += size =>
+        {
+            synchronizing = true;
+            var label = size.ToString(CultureInfo.InvariantCulture);
+            var selected = TextSizePicker.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string)item.Content == label);
+            if (selected is null) { selected = new ComboBoxItem { Content = label }; TextSizePicker.Items.Add(selected); }
+            TextSizePicker.SelectedItem = selected;
+            synchronizing = false;
+        };
+        Editor.Tool = EditorTool.Select;
+        Editor.ZoomChanged += zoom => { synchronizing = true; ZoomSlider.Value = zoom; ZoomLabel.Text = $"{zoom:P0}"; synchronizing = false; };
+        thumbnails.Tick += (_, _) => { thumbnails.Stop(); RefreshThumbnails(); };
+        autosave.Tick += async (_, _) => await AutoSaveAsync();
+        SourceInitialized += (_, _) => { hotkeys = new HotkeyService(new WindowInteropHelper(this).Handle); hotkeys.Pressed += HotkeyPressed; };
+        Loaded += async (_, _) => await InitializeAsync();
+        Closing += OnClosing;
+        Closed += (_, _) => { autosave.Stop(); thumbnails.Stop(); hotkeys?.Dispose(); presentation?.Close(); annotation?.Close(); };
+        PreviewKeyDown += OnKeyDown;
+    }
+    private async Task InitializeAsync()
+    {
+        try { settings = await SettingsStore.LoadAsync(); }
+        catch (Exception error) { Report("設定の読み込みに失敗したため初期値で起動します", error); }
+        ApplyTheme();
+        try
+        {
+            var errors = hotkeys!.Configure(settings.Hotkeys);
+            if (errors.Count > 0) MessageBox.Show(this, string.Join("\n", errors) + "\n設定画面で変更できます。", "ショートカットの競合", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        catch (Exception error) { Report("ショートカットを登録できません", error); }
+        if (File.Exists(SettingsStore.RecoveryPath))
+        {
+            var answer = MessageBox.Show(this, "前回の自動保存データが見つかりました。復元しますか？\n「いいえ」を選ぶと自動保存データを破棄します。", "ノートの復旧", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            try
+            {
+                if (answer == MessageBoxResult.Yes) { vm.Reset(await Task.Run(() => store.LoadAsync(SettingsStore.RecoveryPath)), recovered: true); Status.Text = "自動保存から復元しました。名前を付けて保存してください。"; }
+                else File.Delete(SettingsStore.RecoveryPath);
+            }
+            catch (Exception error) { Report("自動保存データを復旧できません。元ファイルは保持しています", error); }
+        }
+        RenderCurrentPage(); Editor.FitPage(); autosave.Start();
+    }
+    private void RenderCurrentPage()
+    {
+        if (vm.CurrentPage is not { } page) return;
+        Editor.LoadPage(page, vm.Notebook.Assets);
+        synchronizing = true;
+        BackgroundPicker.SelectedIndex = (int)page.Background;
+        var widths = new[] { 364/25.4*96, 297/25.4*96, 257/25.4*96, 1280 };
+        SizePicker.SelectedIndex = Array.FindIndex(widths, w => Math.Abs(page.Width-w)<1);
+        synchronizing = false;
+    }
+    private void OnKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            if (e.Key == Key.S) { e.Handled = true; Save_Click(this, new()); }
+            else if (e.Key == Key.O) { e.Handled = true; Open_Click(this, new()); }
+        }
+        else if (!Editor.IsEditingText && Keyboard.Modifiers == ModifierKeys.None && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase && Keyboard.FocusedElement is not ComboBox)
+        {
+            if (e.Key == Key.T) { Editor.Tool = EditorTool.Text; Editor.Focus(); e.Handled = true; }
+            else if (e.Key == Key.V) { Editor.Tool = EditorTool.Select; Editor.Focus(); e.Handled = true; }
+            else if (e.Key == Key.P) { Editor.Tool = EditorTool.Pen; Editor.Focus(); e.Handled = true; }
+        }
+    }
+    private async void New_Click(object sender, RoutedEventArgs e)
+    {
+        if (documentBusy) return; documentBusy = true;
+        try
+        {
+            if (!await ConfirmSaveAsync()) return;
+            await ClearRecoveryAsync(); vm.Reset(new()); recoveryRevision = -1; Editor.FitPage(); Status.Text = "B4横向きの新しいノートを作成しました。";
+        }
+        catch (Exception error) { Report("新規ノートを作成できません", error); }
+        finally { documentBusy = false; }
+    }
+    private async void Open_Click(object sender, RoutedEventArgs e)
+    {
+        if (documentBusy) return;
+        var dialog = new OpenFileDialog { Filter = "ClassInk ノート|*.classink", CheckFileExists = true };
+        if (dialog.ShowDialog(this) != true) return;
+        documentBusy = true;
+        try
+        {
+            if (!await ConfirmSaveAsync()) return;
+            var notebook = await Task.Run(() => store.LoadAsync(dialog.FileName));
+            // Decode before replacing the current notebook so damaged image data cannot strand the editor.
+            foreach (var asset in notebook.Assets.Values) NoteEditor.Decode(asset);
+            await ClearRecoveryAsync(); vm.Reset(notebook, dialog.FileName); recoveryRevision = -1; Editor.FitPage(); Status.Text = "ノートを開きました。";
+        }
+        catch (Exception error) { Report("ノートを開けません", error); }
+        finally { documentBusy = false; }
+    }
+    private async void Save_Click(object sender, RoutedEventArgs e)
+    {
+        if (documentBusy) return; documentBusy = true;
+        try { await SaveAsync(); } finally { documentBusy = false; }
+    }
+    private async Task<bool> SaveAsync()
+    {
+        Editor.Flush();
+        var path = vm.FilePath;
+        if (path is null)
+        {
+            var dialog = new SaveFileDialog { Filter = "ClassInk ノート|*.classink", DefaultExt = ".classink", FileName = "講義ノート.classink" };
+            if (dialog.ShowDialog(this) != true) return false; path = dialog.FileName;
+        }
+        await ioGate.WaitAsync();
+        try
+        {
+            var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
+            await Task.Run(() => store.SaveAsync(snapshot, path));
+            vm.FilePath = path; vm.MarkSaved(revision);
+            Status.Text = "保存しました · " + Path.GetFileName(path);
+            return !vm.IsDirty;
+        }
+        catch (Exception error) { Report("保存に失敗しました。編集内容は画面に残っています", error); return false; }
+        finally { ioGate.Release(); }
+    }
+    private async Task AutoSaveAsync()
+    {
+        if (!vm.IsDirty || vm.Revision == recoveryRevision || documentBusy || ioGate.CurrentCount == 0) return;
+        await ioGate.WaitAsync();
+        try
+        {
+            Editor.Flush(); var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
+            await Task.Run(() => store.SaveAsync(snapshot, SettingsStore.RecoveryPath)); recoveryRevision = revision;
+            Status.Text = $"復旧用データを自動保存しました · {DateTime.Now:HH:mm:ss}";
+        }
+        catch (Exception error) { Status.Text = "自動保存に失敗: " + error.Message; }
+        finally { ioGate.Release(); }
+    }
+    private async Task ClearRecoveryAsync()
+    {
+        await ioGate.WaitAsync();
+        try { if (File.Exists(SettingsStore.RecoveryPath)) File.Delete(SettingsStore.RecoveryPath); }
+        finally { ioGate.Release(); }
+    }
+    private async Task<bool> ConfirmSaveAsync()
+    {
+        Editor.Flush(); if (!vm.IsDirty) return true;
+        var result = MessageBox.Show(this, "変更したノートを保存しますか？", "ClassInk", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+        return result == MessageBoxResult.No || (result == MessageBoxResult.Yes && await SaveAsync());
+    }
+    private async void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (closeApproved) return;
+        e.Cancel = true; if (documentBusy) { Status.Text = "処理完了後に終了してください。"; return; }
+        documentBusy = true;
+        try
+        {
+            if (!await ConfirmSaveAsync()) return;
+            autosave.Stop(); await ClearRecoveryAsync(); closeApproved = true; Close();
+        }
+        catch (Exception error) { Report("終了処理に失敗しました", error); }
+        finally { documentBusy = false; }
+    }
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        if (documentBusy) return;
+        var dialog = new SaveFileDialog { Filter = "PDF|*.pdf", DefaultExt = ".pdf", FileName = "講義ノート.pdf" };
+        if (dialog.ShowDialog(this) != true) return;
+        documentBusy = true;
+        try
+        {
+            Editor.Flush(); var snapshot = ModelJson.Snapshot(vm.Notebook);
+            await AtomicFile.WriteAsync(dialog.FileName, async stream =>
+            {
+                using var pdf = new PdfWriter(stream);
+                for (var i=0; i<snapshot.Pages.Count; i++)
+                {
+                    Status.Text = $"PDFを書き出しています · {i+1} / {snapshot.Pages.Count}";
+                    await Dispatcher.Yield(DispatcherPriority.Background);
+                    var image = NoteEditor.Render(snapshot.Pages[i], snapshot.Assets, 144);
+                    var encoder = new JpegBitmapEncoder { QualityLevel = 92 };
+                    encoder.Frames.Add(BitmapFrame.Create(image)); using var buffer = new MemoryStream(); encoder.Save(buffer);
+                    var bytes = buffer.ToArray(); var page = snapshot.Pages[i];
+                    await Task.Run(() => pdf.AddPage(bytes, image.PixelWidth, image.PixelHeight, page.Width, page.Height));
+                }
+                pdf.Complete();
+            });
+            Status.Text = "全ページをPDF出力しました（144 dpi・画像形式）。";
+        }
+        catch (Exception error) { Report("PDFを書き出せません", error); }
+        finally { documentBusy = false; }
+    }
+    private async void Image_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Filter = "画像|*.png;*.jpg;*.jpeg;*.bmp", CheckFileExists = true };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            if (new FileInfo(dialog.FileName).Length > 64*1024*1024) throw new InvalidOperationException("画像ファイルは64 MiB以内にしてください。");
+            var bytes = await File.ReadAllBytesAsync(dialog.FileName); var bitmap = NoteEditor.Decode(bytes);
+            vm.AddImage(NoteEditor.EncodePng(bitmap), bitmap.PixelWidth, bitmap.PixelHeight);
+        }
+        catch (Exception error) { Report("画像を追加できません", error); }
+    }
+    private async void Capture_Click(object sender, RoutedEventArgs e) => await BeginCaptureAsync(false);
+    private async void HotkeyPressed(int index)
+    {
+        if (index == 0 || index == 1) await BeginCaptureAsync(index == 1);
+        else if (index == 2) { annotation?.Close(); ShowNotebook(); }
+        else if (index == 3) Present_Click(this, new());
+    }
+    private async Task BeginCaptureAsync(bool immediate)
+    {
+        if (capturing || documentBusy || presentation is not null) return;
+        if (annotation is not null) { annotation.Activate(); return; }
+        capturing = true; var wasVisible = IsVisible; var previousState = WindowState;
+        var returnWindow = IntPtr.Zero;
+        var sentToNotebook = false;
+        var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.CaptureDisplay) ?? DisplayService.AtCursor();
+        try
+        {
+            Editor.Flush(); Hide(); await Task.Delay(180);
+            returnWindow = DisplayService.GetForegroundWindow();
+            var bitmap = await Task.Run(() => DisplayService.Capture(display));
+            if (immediate)
+            {
+                vm.ImportCapture(NoteEditor.EncodePng(bitmap), bitmap.PixelWidth, bitmap.PixelHeight, [], true, false);
+                ShowNotebook(); Status.Text = "画面キャプチャを新規ページに取り込みました。";
+            }
+            else
+            {
+                annotation = new ScreenAnnotationWindow(bitmap);
+                annotation.SendRequested += transfer =>
+                {
+                    vm.ImportCapture(transfer.Background, transfer.Width, transfer.Height, transfer.Annotations, transfer.NewPage, transfer.Flattened);
+                    sentToNotebook = true;
+                    annotation?.Close(); ShowNotebook(); Status.Text = "画面をノートに取り込みました。選択ツール・消しゴムで注釈を編集できます。";
+                };
+                annotation.Closed += (_, _) =>
+                {
+                    annotation = null;
+                    if (wasVisible)
+                    {
+                        // Esc should resume the teaching application rather than activate the notebook.
+                        var activated = ShowActivated; ShowActivated = false; Show(); WindowState = previousState; ShowActivated = activated;
+                    }
+                    if (!sentToNotebook) DisplayService.RestoreForegroundWindow(returnWindow);
+                };
+                annotation.Show(); DisplayService.PlaceWindow(annotation, display); annotation.Activate();
+            }
+        }
+        catch (Exception error) { annotation?.Close(); ShowNotebook(); Report("画面キャプチャに失敗しました", error); }
+        finally { capturing = false; }
+    }
+    private void ShowNotebook() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
+    private void Present_Click(object sender, RoutedEventArgs e)
+    {
+        if (annotation is not null || documentBusy) return;
+        if (presentation is not null) { presentation.Close(); return; }
+        try
+        {
+            Editor.Flush(); var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.PresentationDisplay) ?? DisplayService.AtCursor();
+            presentation = new PresentationWindow(vm); presentation.Closed += (_, _) => { presentation = null; RenderCurrentPage(); };
+            presentation.Show(); DisplayService.PlaceWindow(presentation, display); presentation.Activate();
+        }
+        catch (Exception error) { presentation?.Close(); Report("投影を開始できません", error); }
+    }
+    private async void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SettingsWindow(settings) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        try
+        {
+            var errors = hotkeys!.Configure(dialog.Settings.Hotkeys);
+            if (errors.Count > 0) { hotkeys.Configure(settings.Hotkeys); throw new InvalidOperationException(string.Join("\n", errors)); }
+            try { await SettingsStore.SaveAsync(dialog.Settings); }
+            catch { hotkeys.Configure(settings.Hotkeys); throw; }
+            settings = dialog.Settings; ApplyTheme(); Status.Text = "設定を保存しました。";
+        }
+        catch (Exception error) { Report("設定を保存できません", error); }
+    }
+    private void ApplyTheme()
+    {
+        var dark = settings.DarkTheme;
+        void Set(string key, string color) => Application.Current.Resources[key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
+        Set("ShellBrush", dark ? "#151D2B" : "#F2F5F9"); Set("PanelBrush", dark ? "#202B3D" : "#FFFFFF");
+        Set("TextBrush", dark ? "#E3EBF7" : "#243246"); Set("MutedBrush", dark ? "#A6B5CA" : "#65748B"); Set("LineBrush", dark ? "#35445D" : "#DEE5EF");
+    }
+    private void Tool_Checked(object sender, RoutedEventArgs e) { if (Editor is null) return; Editor.Tool = Enum.Parse<EditorTool>((string)((RadioButton)sender).Tag); }
+    private void Shape_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (Editor is not null && ShapePicker.SelectedItem is ComboBoxItem { Tag: string value }) Editor.Tool = Enum.Parse<EditorTool>(value);
+    }
+    private void Color_Click(object sender, RoutedEventArgs e) { Editor.ApplyColor((string)((Button)sender).Tag); Status.Text = "色を変更しました（選択中の文字・図形・線にも適用）。"; }
+    private void TextSize_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (Editor is not null && !synchronizing && TextSizePicker.SelectedItem is ComboBoxItem item)
+            Editor.ApplyTextFontSize(double.Parse((string)item.Content, CultureInfo.InvariantCulture));
+    }
+    private void Width_Changed(object sender, SelectionChangedEventArgs e) { if (Editor is null) return; Editor.PenWidth = double.Parse((string)((ComboBoxItem)WidthPicker.SelectedItem).Tag, CultureInfo.InvariantCulture); Editor.UpdateTool(); }
+    private void Fit_Click(object sender, RoutedEventArgs e) => Editor.FitPage();
+    private void Zoom_Changed(object sender, RoutedPropertyChangedEventArgs<double> e) { if (Editor is not null && !synchronizing) Editor.SetZoom(e.NewValue); }
+    private void Format_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (Editor is null || synchronizing || vm.CurrentPage is null || SizePicker.SelectedIndex < 0 || BackgroundPicker.SelectedIndex < 0) return;
+        var sizes = new[] { (364/25.4*96,257/25.4*96), (297/25.4*96,210/25.4*96), (257/25.4*96,182/25.4*96), (1280d,720d) };
+        var size = sizes[SizePicker.SelectedIndex]; vm.SetPageFormat(size.Item1, size.Item2, (BackgroundKind)BackgroundPicker.SelectedIndex);
+    }
+    private void DeletePage_Click(object sender, RoutedEventArgs e)
+    {
+        if (vm.Pages.Count > 1 && MessageBox.Show(this, "このページを削除しますか？（Undoで復元できます）", "ページ削除", MessageBoxButton.YesNo) == MessageBoxResult.Yes) vm.DeletePage();
+    }
+    private void MoveUp_Click(object sender, RoutedEventArgs e) => vm.MovePage(-1);
+    private void MoveDown_Click(object sender, RoutedEventArgs e) => vm.MovePage(1);
+    private void Rename_Click(object sender, RoutedEventArgs e) { var title = InputDialog.Ask(this, "ノートの名前", "ノート名", vm.Notebook.Title); if (title is not null) vm.Rename(title); }
+    private void Thumbnail_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Image image && image.DataContext is NotebookPage page) image.Source = NoteEditor.Render(page, vm.Notebook.Assets, 14);
+    }
+    private void RefreshThumbnails()
+    {
+        foreach (var image in Descendants<Image>(PageList)) if (image.DataContext is NotebookPage page) image.Source = NoteEditor.Render(page, vm.Notebook.Assets, 14);
+    }
+    private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var i=0; i<VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent,i); if (child is T match) yield return match;
+            foreach (var descendant in Descendants<T>(child)) yield return descendant;
+        }
+    }
+    private void Report(string operation, Exception error) { Status.Text = operation + ": " + error.Message; MessageBox.Show(this, operation + "\n\n" + error.Message, "ClassInk", MessageBoxButton.OK, MessageBoxImage.Warning); }
+}

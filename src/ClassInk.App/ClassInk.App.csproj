@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework><OutputType>WinExe</OutputType><UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest><AssemblyName>ClassInk</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ClassInk.Core/ClassInk.Core.csproj" />
+    <ProjectReference Include="../ClassInk.Infrastructure/ClassInk.Infrastructure.csproj" />
+    <ProjectReference Include="../ClassInk.Windows/ClassInk.Windows.csproj" />
+  </ItemGroup>
+</Project>
