@@ -288,7 +288,10 @@ public partial class MainWindow : Window
                         : ImportScreen(transfer,previous);
                     Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids);
                     sentToNotebook = true;
-                    annotation?.Close(); ShowNotebook(); Status.Text = "画面をノートに取り込みました。選択ツール・消しゴムで注釈を編集できます。";
+                    annotation?.Close(); ShowNotebook();
+                    Status.Text = transfer.Flattened
+                        ? "画像を貼り付けました。ドラッグで移動、枠でサイズ変更、「トリミング」で切り取れます。"
+                        : "背景画像と注釈を取り込みました。それぞれ選択して編集できます。";
                 };
                 annotation.Closed += (_, _) =>
                 {
