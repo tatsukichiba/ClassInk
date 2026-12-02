@@ -139,6 +139,7 @@ public sealed class NoteEditor : UserControl
         Add("範囲を選択", () => Tool = EditorTool.Region);
         Add("ペン", () => Tool = EditorTool.Pen, "P");
         Add("文字を追加", () => Tool = EditorTool.Text, "T");
+        Add("すべて選択", SelectAllObjects, "Ctrl+A");
         contextActions.Items.Add(new Separator());
         copyAction = Add("コピー", () => CopyRequested?.Invoke(), "Ctrl+C");
         pasteAction = Add("貼り付け", () => PasteRequested?.Invoke(), "Ctrl+V");
@@ -577,11 +578,46 @@ public sealed class NoteEditor : UserControl
             if (e.Key == Key.Escape || (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))) { CommitTextEditing(); Ink.Focus(); e.Handled = true; }
             return;
         }
-        if (e.Key == Key.Delete) { DeleteSelection(); e.Handled = true; }
-        else if (e.Key == Key.Enter && IsCroppingImage) { ApplyImageCrop(); e.Handled = true; }
-        else if (e.Key == Key.F2) { EditSelectedText(); e.Handled = true; }
-        else if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.Control) { DuplicateSelection(); e.Handled = true; }
+        if (HandleCanvasKey(e.Key, Keyboard.Modifiers)) e.Handled = true;
         else if (e.Key == Key.Escape) { ClearRegion(); Ink.Select(new StrokeCollection(), Array.Empty<UIElement>()); Tool = EditorTool.Select; e.Handled = true; }
+    }
+    internal bool HandleCanvasKey(Key key, ModifierKeys modifiers)
+    {
+        if (IsEditingText) return false;
+        if (modifiers == ModifierKeys.Control)
+        {
+            if (key == Key.C) CopyRequested?.Invoke();
+            else if (key == Key.V) PasteRequested?.Invoke();
+            else if (key == Key.A) SelectAllObjects();
+            else if (key == Key.D) DuplicateSelection();
+            else return false;
+            return true;
+        }
+        if (modifiers == ModifierKeys.None)
+        {
+            if (key == Key.Escape && IsCroppingImage) { CancelImageCrop(); return true; }
+            if (key == Key.Enter && IsCroppingImage) { ApplyImageCrop(); return true; }
+            if (key == Key.Delete) { DeleteSelection(); return true; }
+            if (key == Key.F2) { EditSelectedText(); return true; }
+        }
+        if (IsCroppingImage || modifiers is not (ModifierKeys.None or ModifierKeys.Shift)) return false;
+        var step = modifiers == ModifierKeys.Shift ? 10 : 1;
+        var offset = key switch { Key.Left => new Vector(-step,0), Key.Right => new Vector(step,0),
+            Key.Up => new Vector(0,-step), Key.Down => new Vector(0,step), _ => new Vector() };
+        if (offset.LengthSquared == 0 || GetSelectedObjects().Count == 0) return false;
+        foreach (var element in Ink.GetSelectedElements().OfType<FrameworkElement>())
+        {
+            InkCanvas.SetLeft(element, InkCanvas.GetLeft(element) + offset.X);
+            InkCanvas.SetTop(element, InkCanvas.GetTop(element) + offset.Y);
+        }
+        Ink.GetSelectedStrokes().Transform(new Matrix(1,0,0,1,offset.X,offset.Y), false);
+        QueueCommit(); return true;
+    }
+    private void SelectAllObjects()
+    {
+        Tool = EditorTool.Select;
+        Ink.Select(new StrokeCollection(Ink.Strokes), Ink.Children.OfType<FrameworkElement>()
+            .Where(element => element.Tag is CanvasObject).Cast<UIElement>().ToList());
     }
     private static bool IsInside(DependencyObject? source, DependencyObject ancestor)
     {

@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ClassInk.App;
@@ -111,6 +112,87 @@ internal static partial class Program
             Menu(editor, "複製").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); editor.Flush(); Equal(5, vm.CurrentPage!.Objects.Count);
             vm.Undo(); Equal(4, vm.CurrentPage.Objects.Count);
         });
+        Run("keyboard moves mixed selections together and undo restores their positions", () =>
+        {
+            var vm = new NotebookViewModel(); vm.Reset(Sample()); var page = vm.CurrentPage!;
+            var editor = new NoteEditor(); editor.LoadPage(page, vm.Notebook.Assets);
+            editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
+            vm.RenderRequested += () => editor.LoadPage(vm.CurrentPage!, vm.Notebook.Assets);
+            var before = ModelJson.Clone(page.Objects);
+            Check(editor.HandleCanvasKey(Key.A, ModifierKeys.Control)); Equal(4, editor.GetSelectedObjects().Count);
+            Check(editor.HandleCanvasKey(Key.Right, ModifierKeys.None));
+            Check(editor.HandleCanvasKey(Key.Down, ModifierKeys.Shift)); editor.Flush();
+            foreach (var original in before.Where(o => o is not ClassInk.Core.InkStroke))
+            {
+                var moved = page.Objects.Single(o => o.Id == original.Id);
+                Check(Math.Abs(original.X + 1 - moved.X) < .001); Check(Math.Abs(original.Y + 10 - moved.Y) < .001);
+            }
+            var ink = page.Objects.OfType<ClassInk.Core.InkStroke>().Single();
+            var oldInk = before.OfType<ClassInk.Core.InkStroke>().Single();
+            var inkBounds = NoteEditor.ToStroke(oldInk).GetBounds();
+            Check(Math.Abs(inkBounds.X + 1 - ink.X) < .001); Check(Math.Abs(inkBounds.Y + 10 - ink.Y) < .001);
+            Equal(oldInk.Points[1].Pressure, ink.Points[1].Pressure);
+            Equal(oldInk.Points[1].X + 1, ink.Points[1].X); Equal(oldInk.Thickness, ink.Thickness);
+            var movedJson = JsonSerializer.Serialize(page.Objects, ModelJson.Options);
+            vm.Undo(); Equal(JsonSerializer.Serialize(before, ModelJson.Options), JsonSerializer.Serialize(page.Objects, ModelJson.Options));
+            vm.Redo(); Equal(movedJson, JsonSerializer.Serialize(page.Objects, ModelJson.Options));
+        });
+        Run("canvas shortcuts route copy paste while inline text retains its own keys", () =>
+        {
+            var n = Sample(); var editor = new NoteEditor(); editor.LoadPage(n.Pages[0], n.Assets);
+            var copies = 0; var pastes = 0; editor.CopyRequested += () => copies++; editor.PasteRequested += () => pastes++;
+            Check(editor.HandleCanvasKey(Key.C, ModifierKeys.Control)); Check(editor.HandleCanvasKey(Key.V, ModifierKeys.Control));
+            Equal(1, copies); Equal(1, pastes);
+            editor.InsertText(new Point(40,40));
+            Check(!editor.HandleCanvasKey(Key.A, ModifierKeys.Control)); Check(!editor.HandleCanvasKey(Key.C, ModifierKeys.Control));
+            Check(!editor.HandleCanvasKey(Key.V, ModifierKeys.Control)); Check(!editor.HandleCanvasKey(Key.Right, ModifierKeys.None));
+            Check(editor.IsEditingText); Equal(1, copies); Equal(1, pastes); editor.CancelTextEditing();
+        });
+        Run("screen select all excludes the captured background", () =>
+        {
+            var n = Sample(); var page = n.Pages[0]; ((ImageObject)page.Objects[0]).IsBackground = true;
+            var editor = new NoteEditor { AllowBackgroundSelection = false, Tool = EditorTool.Region }; editor.LoadPage(page, n.Assets);
+            editor.HandleCanvasKey(Key.A, ModifierKeys.Control); Equal(3, editor.GetSelectedObjects().Count);
+            var background = ModelJson.Clone(page.Objects[0]);
+            editor.HandleCanvasKey(Key.Right, ModifierKeys.Shift); editor.Flush();
+            Equal(background.X, editor.GetObjects().Single(o => o.Id == background.Id).X);
+        });
+        Run("full screen crop Escape cancels cropping before exiting", () =>
+        {
+            var vm = new NotebookViewModel(); vm.Reset(Sample());
+            var window = Offscreen(new PresentationWindow(vm)); window.Show();
+            var editor = ((Grid)window.Content).Children.OfType<NoteEditor>().Single();
+            editor.SelectAt(new Point(120,220)); Check(editor.BeginImageCrop());
+            editor.SelectRegion(new Point(100,200), new Point(150,250));
+            SendKey(window, Key.Escape); Check(window.IsVisible && !editor.IsCroppingImage);
+            Equal(4, vm.CurrentPage!.Objects.Count);
+            SendKey(window, Key.Escape); Check(!window.IsVisible);
+        });
+        Run("full screen selected arrows move objects and unselected arrows change pages", () =>
+        {
+            var vm = new NotebookViewModel(); vm.Reset(Sample());
+            var window = Offscreen(new PresentationWindow(vm)); window.Show();
+            var editor = ((Grid)window.Content).Children.OfType<NoteEditor>().Single();
+            var first = vm.CurrentPage!; var text = first.Objects.OfType<TextObject>().Single(); var oldX = text.X;
+            editor.SelectObjects([text.Id]); SendKey(window, Key.Right); editor.Flush();
+            Equal(first.Id, vm.CurrentPage!.Id); Equal(oldX+1, vm.CurrentPage.Objects.OfType<TextObject>().Single().X);
+            editor.SelectObjects([]); SendKey(window, Key.Right); Equal(vm.Pages[1].Id, vm.CurrentPage!.Id); window.Close();
+        });
+        Run("PC controls fold and temporarily hide ink without ending the session", () =>
+        {
+            var n = Sample(); var paused = Offscreen(new Window()); paused.Show();
+            using var session = new DesktopInteractionSession(paused, DisplayService.GetDisplays()[0], NoteEditor.RenderAnnotations(n.Pages[0], n.Assets), null, "書き込みへ戻る  Ctrl+Alt+1");
+            var overlay = Offscreen(session.InkOverlay!); overlay.Show(); Offscreen(session.Controls); session.Controls.Show();
+            var finished = 0; session.Finished += () => finished++;
+            var toggle = FindAll<Button>(session.Controls).Single(b => b.Content is string s && s == "注釈を一時非表示");
+            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Equal(0d, overlay.Opacity); Equal(0, finished);
+            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Equal(1d, overlay.Opacity);
+            var fold = FindAll<Button>(session.Controls).Single(b => b.Content is string s && s == "小さく");
+            fold.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Equal(300d, session.Controls.Width); Check(!toggle.IsVisible);
+            Check(FindAll<Button>(session.Controls).Any(b => b.IsVisible && b.Content is string s && s == "書き込みへ戻る"));
+            fold.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Equal(500d, session.Controls.Width); Check(toggle.IsVisible); Equal(0, finished);
+            paused.Close(); Equal(1, finished);
+        });
         Run("desktop ink contains annotations with a transparent background", () =>
         {
             var n = Sample(); var bitmap = NoteEditor.RenderAnnotations(n.Pages[0], n.Assets);
@@ -174,6 +256,8 @@ internal static partial class Program
         Dispatcher.PushFrame(frame);
     }
     private static MenuItem Menu(NoteEditor editor, string header) => editor.Ink.ContextMenu.Items.OfType<MenuItem>().Single(item => (string)item.Header == header);
+    private static void SendKey(Window window, Key key) => window.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
+        PresentationSource.FromVisual(window)!, 0, key) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
     private static IEnumerable<T> FindAll<T>(DependencyObject parent) where T : DependencyObject
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)

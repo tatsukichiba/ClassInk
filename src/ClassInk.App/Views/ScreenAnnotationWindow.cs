@@ -82,6 +82,8 @@ public sealed class ScreenAnnotationWindow : Window
         Closed+=(_,_)=>hideTools.Stop();
         PreviewKeyDown+=(_,e)=>
         {
+            if(tools.IsKeyboardFocusWithin) return;
+            if(editor.HandleCanvasKey(e.Key,Keyboard.Modifiers)) { e.Handled=true; return; }
             if(e.Key==Key.Escape) { Close(); e.Handled=true; }
             else if(editor.IsEditingText) return;
             else if(e.Key==Key.F4 && Keyboard.Modifiers==ModifierKeys.None) { DesktopOperationRequested?.Invoke(); e.Handled=true; }

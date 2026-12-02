@@ -37,7 +37,15 @@ public sealed class PresentationWindow : Window
         Button("隠す Tab", () => tools.Visibility = Visibility.Collapsed);
         editor.ObjectsChanged += objects => vm.ReplaceObjects(objects);
         editor.CopyRequested += () => Safe(() => CanvasClipboard.CopyFromEditor(editor, vm.Notebook, vm.CurrentPage!));
-        editor.PasteRequested += () => Safe(() => { if (CanvasClipboard.Read() is { } content) editor.SelectObjects(vm.PasteObjects(content)); });
+        editor.PasteRequested += () => Safe(() =>
+        {
+            editor.Flush();
+            if (CanvasClipboard.Read() is { } content)
+            {
+                foreach (var bytes in content.Assets.Values) NoteEditor.Decode(bytes);
+                var ids = vm.PasteObjects(content); editor.Tool = EditorTool.Select; editor.SelectObjects(ids);
+            }
+        });
         editor.AddContextAction("PCを操作", () => DesktopOperationRequested?.Invoke());
         editor.UndoRequested += vm.Undo; editor.RedoRequested += vm.Redo;
         editor.ImageCropRequested += (id,region) => Safe(() =>
@@ -60,6 +68,8 @@ public sealed class PresentationWindow : Window
         shade.MouseDown += (_, _) => ToggleBlackout();
         PreviewKeyDown += (_, e) =>
         {
+            if (tools.IsKeyboardFocusWithin) return;
+            if (editor.HandleCanvasKey(e.Key, Keyboard.Modifiers)) { e.Handled = true; return; }
             if (e.Key == Key.Escape) Close();
             else if (editor.IsEditingText) return;
             else if (e.Key==Key.F4 && Keyboard.Modifiers==ModifierKeys.None) DesktopOperationRequested?.Invoke();
@@ -67,10 +77,10 @@ public sealed class PresentationWindow : Window
             else if (e.Key == Key.T && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Text;
             else if (e.Key == Key.P && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Pen;
             else if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.None) editor.Tool = EditorTool.Select;
-            else if (e.Key is Key.Right or Key.PageDown) Move(1);
-            else if (e.Key is Key.Left or Key.PageUp) Move(-1);
-            else if (e.Key == Key.B) ToggleBlackout();
-            else if (e.Key == Key.L) { laserOn = !laserOn; laser.Visibility = laserOn ? Visibility.Visible : Visibility.Collapsed; }
+            else if (Keyboard.Modifiers == ModifierKeys.None && e.Key is (Key.Right or Key.PageDown)) Move(1);
+            else if (Keyboard.Modifiers == ModifierKeys.None && e.Key is (Key.Left or Key.PageUp)) Move(-1);
+            else if (e.Key == Key.B && Keyboard.Modifiers == ModifierKeys.None) ToggleBlackout();
+            else if (e.Key == Key.L && Keyboard.Modifiers == ModifierKeys.None) { laserOn = !laserOn; laser.Visibility = laserOn ? Visibility.Visible : Visibility.Collapsed; }
             else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.None) { spotOn = !spotOn; spotlight.Visibility = spotOn ? Visibility.Visible : Visibility.Collapsed; }
             else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z) vm.Undo();
             else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Y) vm.Redo();

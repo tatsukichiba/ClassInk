@@ -6,6 +6,7 @@ using ClassInk.App.Controls;
 using ClassInk.App.ViewModels;
 using ClassInk.App.Views;
 using ClassInk.Core;
+using ClassInk.Windows;
 
 namespace ClassInk.Tests;
 
@@ -30,6 +31,8 @@ internal sealed class InteractionPreviewWindow : Window
             var ids=vm.PasteObjects(clip); editor.Tool=EditorTool.Select; editor.SelectObjects(ids);
         }
         Button("貼り付け Ctrl+V",Paste);
+        editor.CopyRequested += () => CanvasClipboard.CopyFromEditor(editor,vm.Notebook,vm.CurrentPage!);
+        editor.PasteRequested += Paste; editor.UndoRequested += vm.Undo; editor.RedoRequested += vm.Redo;
         Button("トリミング",()=> { editor.BeginImageCrop(); status.Text="残す範囲をドラッグ → Enterで確定 / Escで取消"; editor.Focus(); });
         Button("切取を確定",()=>editor.ApplyImageCrop());
         editor.ImageCropRequested+=(id,region)=>
@@ -42,6 +45,20 @@ internal sealed class InteractionPreviewWindow : Window
         {
             editor.Flush();
             var screen = new ScreenAnnotationWindow(NoteEditor.Render(vm.CurrentPage!,vm.Notebook.Assets,96)) { WindowState=WindowState.Maximized };
+            DesktopInteractionSession? desktop = null;
+            screen.DesktopOperationRequested += () =>
+            {
+                if (desktop is not null) return;
+                var session = new DesktopInteractionSession(screen,DisplayService.AtCursor(),screen.CreateDesktopInk(),
+                    async display =>
+                    {
+                        var updated = await Task.Run(() => DisplayService.Capture(display));
+                        if (desktop is not null) screen.UpdateCapture(updated);
+                    },"書き込みへ戻る");
+                desktop = session; session.Finished += () => desktop = null;
+                session.Start(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+            };
+            screen.Closed += (_,_) => desktop?.Dispose();
             screen.SendRequested += transfer =>
             {
                 if(transfer.Flattened && !transfer.NewPage)

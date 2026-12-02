@@ -38,15 +38,41 @@ internal sealed class DesktopInteractionSession : IDisposable
         controls = new Window { Title = "ClassInk — PC操作", Width = 500, SizeToContent = SizeToContent.Height,
             WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
             ShowActivated = false, Topmost = true };
-        var panel = new StackPanel { Margin = new Thickness(12) };
-        panel.Children.Add(new TextBlock { Text = ink is null ? "PC操作中 · ノートと注釈は保持しています" : "PC操作中 · 注釈の下のアプリを操作できます", FontWeight = FontWeights.Bold });
-        var buttons = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) }; panel.Children.Add(buttons);
-        resumeButton = new Button { Content = resumeLabel }; buttons.Children.Add(resumeButton);
+        var panel = new StackPanel { Margin = new Thickness(8) };
+        var header = new DockPanel(); panel.Children.Add(header);
+        var fold = new Button { Content = "小さく", Padding = new Thickness(8,2,8,2), ToolTip = "操作パネルを折りたたむ" };
+        DockPanel.SetDock(fold, Dock.Right); header.Children.Add(fold);
+        var title = new TextBlock { Text = "PC操作中 · ドラッグで移動", FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+        header.Children.Add(title);
+        resumeButton = new Button { Content = resumeLabel }; panel.Children.Add(resumeButton);
+        var details = new StackPanel(); panel.Children.Add(details);
+        details.Children.Add(new TextBlock { Text = ink is null ? "ノートと注釈は保持しています" : "注釈の下のアプリを操作できます", Margin = new Thickness(4), TextWrapping = TextWrapping.Wrap });
+        var buttons = new WrapPanel(); details.Children.Add(buttons);
+        if (inkOverlay is not null)
+        {
+            var toggleInk = new Button { Content = "注釈を一時非表示", ToolTip = "見づらいときだけ隠します。注釈は削除しません" }; buttons.Children.Add(toggleInk);
+            toggleInk.Click += (_, _) =>
+            {
+                if (disposed || resuming) return;
+                inkOverlay.Opacity = inkOverlay.Opacity == 0 ? 1 : 0;
+                toggleInk.Content = inkOverlay.Opacity == 0 ? "注釈を再表示" : "注釈を一時非表示";
+            };
+        }
         var exit = new Button { Content = "終了" }; buttons.Children.Add(exit);
+        var compact = false;
+        fold.Click += (_, _) =>
+        {
+            compact = !compact; details.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            controls.Width = compact ? 300 : 500;
+            title.Text = compact ? "PC操作中" : "PC操作中 · ドラッグで移動";
+            fold.Content = compact ? "詳しく" : "小さく";
+            fold.ToolTip = compact ? "操作パネルを広げる" : "操作パネルを折りたたむ";
+            resumeButton.Content = compact ? resumeLabel.Split("  ")[0] : resumeLabel;
+        };
         resumeButton.Click += async (_, _) => await ResumeAsync();
         exit.Click += (_, _) => pausedWindow.Close();
         controls.Content = panel;
-        panel.MouseLeftButtonDown += (_, e) => { if (e.OriginalSource is TextBlock) controls.DragMove(); };
+        title.MouseLeftButtonDown += (_, e) => { controls.DragMove(); e.Handled = true; };
         controls.Closed += (_, _) => { controlsClosed = true; if (!disposed) pausedWindow.Close(); };
         controls.PreviewKeyDown += async (_, e) =>
         {
