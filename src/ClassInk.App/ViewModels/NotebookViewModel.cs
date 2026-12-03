@@ -110,6 +110,8 @@ public sealed class NotebookViewModel : INotifyPropertyChanged
     {
         var page = CurrentPage!; var old = (page.Width, page.Height, page.Background);
         if (old == (width, height, background)) return;
+        // Reloading the editor would discard an inline draft unless it is committed first.
+        PageChanging?.Invoke();
         Execute(new EditCommand(() => { page.Width = width; page.Height = height; page.Background = background; },
             () => { page.Width = old.Width; page.Height = old.Height; page.Background = old.Background; }));
     }
@@ -137,14 +139,16 @@ public sealed class NotebookViewModel : INotifyPropertyChanged
     }
     public void AddImage(byte[] bytes, double pixelWidth, double pixelHeight)
     {
+        EnsureAssetCapacity(bytes.Length); PageChanging?.Invoke();
         var page = CurrentPage!; var id = Guid.NewGuid().ToString("N") + ".png";
-        EnsureAssetCapacity(bytes.Length); Notebook.Assets.Add(id, bytes);
+        Notebook.Assets.Add(id, bytes);
         var fit = CoordinateTransform.Fit(pixelWidth, pixelHeight, page.Width * .8, page.Height * .8);
         ReplaceObjects([..page.Objects, new ImageObject { AssetId = id, X = fit.X + page.Width*.1, Y = fit.Y + page.Height*.1, Width = pixelWidth*fit.Scale, Height = pixelHeight*fit.Scale, ZIndex = page.Objects.Count }], true);
     }
     public void ImportCapture(byte[] background, double width, double height, List<CanvasObject> annotations, bool newPage, bool flattened)
     {
         EnsureAssetCapacity(background.Length);
+        PageChanging?.Invoke();
         var id = Guid.NewGuid().ToString("N") + ".png"; Notebook.Assets.Add(id, background);
         var target = newPage ? new NotebookPage { Title = "画面キャプチャ", Background = BackgroundKind.Blank } : CurrentPage!;
         var fit = CoordinateTransform.Fit(width, height, target.Width, target.Height);
@@ -159,6 +163,7 @@ public sealed class NotebookViewModel : INotifyPropertyChanged
         NotebookStore.Validate(clipboard);
         if (clipboard.Pages.Count != 1) throw new InvalidOperationException("貼り付け内容が不正です。");
         EnsureAssetCapacity(clipboard.Assets.Values.Sum(bytes => (long)bytes.Length));
+        PageChanging?.Invoke();
         var source = clipboard.Pages[0]; var page = CurrentPage!;
         var scale = Math.Min(1,Math.Min(page.Width*.8/source.Width,page.Height*.8/source.Height));
         var x = (page.Width-source.Width*scale)/2; var y = (page.Height-source.Height*scale)/2;
@@ -179,6 +184,9 @@ public sealed class NotebookViewModel : INotifyPropertyChanged
             ?? throw new InvalidOperationException("トリミングする画像を選択してください。");
         if (!new[] {x,y,width,height}.All(double.IsFinite) || width<=0 || height<=0) throw new ArgumentException("切り取り範囲が不正です。");
         EnsureAssetCapacity(cropped.Length);
+        PageChanging?.Invoke();
+        // The flush can replace model instances, including this image.
+        source = page.Objects.OfType<ImageObject>().Single(o => o.Id == id);
         var image=ModelJson.Clone(source); image.AssetId=Guid.NewGuid().ToString("N")+".png"; image.IsBackground=false;
         image.X=x; image.Y=y; image.Width=width; image.Height=height;
         Notebook.Assets.Add(image.AssetId,cropped);

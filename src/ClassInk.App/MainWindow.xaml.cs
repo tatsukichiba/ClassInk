@@ -293,12 +293,17 @@ public partial class MainWindow : Window
     {
         if (documentBusy) return;
         var dialog = new SaveFileDialog { Filter = "PDF|*.pdf", DefaultExt = ".pdf", FileName = "講義ノート.pdf" };
-        if (dialog.ShowDialog(this) != true) return;
+        if (dialog.ShowDialog(presentation is { IsVisible: true } ? presentation : this) != true) return;
+        await ExportPdfAsync(dialog.FileName);
+    }
+    internal async Task<bool> ExportPdfAsync(string path)
+    {
+        if (isShuttingDown || isClosed || documentBusy) return false;
         documentBusy = true;
         try
         {
-            Editor.Flush(); var snapshot = ModelJson.Snapshot(vm.Notebook);
-            await AtomicFile.WriteAsync(dialog.FileName, async stream =>
+            FlushActiveEditor(); var snapshot = ModelJson.Snapshot(vm.Notebook);
+            await AtomicFile.WriteAsync(path, async stream =>
             {
                 using var pdf = new PdfWriter(stream);
                 for (var i=0; i<snapshot.Pages.Count; i++)
@@ -314,8 +319,9 @@ public partial class MainWindow : Window
                 pdf.Complete();
             });
             Status.Text = "全ページをPDF出力しました（144 dpi・画像形式）。";
+            return true;
         }
-        catch (Exception error) { Report("PDFを書き出せません", error); }
+        catch (Exception error) { Report("PDFを書き出せません", error, presentation); return false; }
         finally { documentBusy = false; }
     }
     private async void Image_Click(object sender, RoutedEventArgs e)
