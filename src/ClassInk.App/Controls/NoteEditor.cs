@@ -547,10 +547,12 @@ public sealed class NoteEditor : UserControl
             if (commit)
             {
                 var draft = ReadTextDraft();
+                var index = Ink.Children.IndexOf(element);
                 Ink.Children.Remove(element);
                 if (!string.IsNullOrWhiteSpace(draft.Text))
                 {
-                    element = CreateElement(draft, assets); Ink.Children.Add(element);
+                    // Replacing the view must preserve the saved overlap order.
+                    element = CreateElement(draft, assets); Ink.Children.Insert(index,element);
                 }
             }
             else if (newText) Ink.Children.Remove(element);

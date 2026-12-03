@@ -371,6 +371,7 @@ internal static partial class Program
         RunRenderBoundaryTests();
         RunModeSwitchTests();
         RunSelectionDragTests();
+        RunTextLayerTests();
         Console.WriteLine($"RESULT: {passed} passed, {failed} failed"); return failed == 0 ? 0 : 1;
     }
     private static Notebook Sample()
