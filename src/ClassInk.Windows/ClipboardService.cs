@@ -15,9 +15,14 @@ public static class ClipboardService
 {
     private const uint Dib = 8;
     private const uint DibV5 = 17;
+    private const uint UnicodeText = 13;
+    private const int MaxTextLength = 100000;
     private const int MaxBytes = 256 * 1024 * 1024;
 
     public static void Write(byte[] png, string format, string metadata)
+        => WriteContent(png, format, metadata, null);
+
+    internal static void WriteContent(byte[] png, string format, string metadata, string? text)
     {
         using var input = new MemoryStream(png);
         using var source = Image.FromStream(input);
@@ -35,6 +40,7 @@ public static class ClipboardService
         using var pngMemory = new ClipboardMemory(png);
         using var dibMemory = new ClipboardMemory(dib);
         using var objectMemory = new ClipboardMemory(Encoding.UTF8.GetBytes(metadata + "\0"));
+        using var textMemory = text is null ? null : new ClipboardMemory(Encoding.Unicode.GetBytes(text.ReplaceLineEndings("\r\n") + "\0"));
         using var owner = new ClipboardOwner();
         Open(owner.Handle);
         try
@@ -44,11 +50,18 @@ public static class ClipboardService
             pngMemory.Transfer(pngFormat);
             dibMemory.Transfer(Dib);
             objectMemory.Transfer(objectFormat);
+            textMemory?.Transfer(UnicodeText);
         }
         finally { CloseClipboard(); }
     }
 
     public static (byte[]? Png, string? Metadata) Read(string format)
+    {
+        var content = ReadContent(format, false);
+        return (content.Png, content.Metadata);
+    }
+
+    internal static (byte[]? Png, string? Metadata, string? Text) ReadContent(string format, bool includeText = true)
     {
         using var owner = new ClipboardOwner();
         byte[] dib;
@@ -57,15 +70,27 @@ public static class ClipboardService
         {
             var objectFormat = RegisteredFormat(format);
             if (IsClipboardFormatAvailable(objectFormat))
-                return (null, Encoding.UTF8.GetString(ReadBytes(objectFormat)).TrimEnd('\0'));
+                return (null, Encoding.UTF8.GetString(ReadBytes(objectFormat)).TrimEnd('\0'), null);
             var pngFormat = RegisteredFormat("PNG");
-            if (IsClipboardFormatAvailable(pngFormat)) return (ReadBytes(pngFormat), null);
+            if (IsClipboardFormatAvailable(pngFormat)) return (ReadBytes(pngFormat), null, null);
             var dibFormat = IsClipboardFormatAvailable(DibV5) ? DibV5 : Dib;
-            if (!IsClipboardFormatAvailable(dibFormat)) return (null, null);
+            if (!IsClipboardFormatAvailable(dibFormat))
+                return (null, null, includeText && IsClipboardFormatAvailable(UnicodeText)
+                    ? DecodeText(ReadBytes(UnicodeText, MaxTextLength * 2 + 256)) : null);
             dib = ReadBytes(dibFormat);
         }
         finally { CloseClipboard(); }
-        return (DibToPng(dib), null);
+        return (DibToPng(dib), null, null);
+    }
+
+    internal static string DecodeText(byte[] bytes)
+    {
+        var length = bytes.Length;
+        for (var i = 0; i + 1 < bytes.Length; i += 2)
+            if (bytes[i] == 0 && bytes[i+1] == 0) { length = i; break; }
+        if (length % 2 != 0) throw new InvalidDataException("クリップボードの文字データが不正です。");
+        if (length / 2 > MaxTextLength) throw new InvalidDataException("貼り付ける文章は10万文字以内にしてください。");
+        return new UnicodeEncoding(false, false, true).GetString(bytes, 0, length);
     }
 
     private static byte[] DibToPng(byte[] dib)
@@ -109,12 +134,12 @@ public static class ClipboardService
         }
         throw new InvalidOperationException("他のアプリがクリップボードを使用中です。少し待ってからもう一度お試しください。");
     }
-    private static byte[] ReadBytes(uint format)
+    private static byte[] ReadBytes(uint format, int maxBytes = MaxBytes)
     {
         var handle = GetClipboardData(format);
         if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var size = GlobalSize(handle).ToUInt64();
-        if (size == 0 || size > MaxBytes) throw new InvalidDataException("クリップボードの内容が大きすぎるか空です。");
+        if (size == 0 || size > (ulong)maxBytes) throw new InvalidDataException("クリップボードの内容が大きすぎるか空です。");
         var pointer = GlobalLock(handle);
         if (pointer == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         try

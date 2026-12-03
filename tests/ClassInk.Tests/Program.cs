@@ -24,6 +24,27 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if(args.Contains("--text-clipboard-probe") || args.Contains("--text-clipboard-read-probe"))
+        {
+            Run("Unicode text clipboard between applications and processes", () =>
+            {
+                const string text = "集合と命題 📘\r\nA ∩ B";
+                if(args.Contains("--text-clipboard-probe"))
+                {
+                    ExternalTextClipboard.SetText(text);
+                    var imported = CanvasClipboard.Read()!;
+                    Equal(text.ReplaceLineEndings("\n"), imported.Pages[0].Objects.OfType<TextObject>().Single().Text);
+                    var vm = new NotebookViewModel(); var ids = vm.PasteObjects(imported); Equal(1,ids.Length);
+                    CanvasClipboard.Copy(CanvasClipboard.Selection(vm.Notebook,vm.CurrentPage!.Objects));
+                }
+                Equal(text.ReplaceLineEndings("\n"), Clipboard.GetText(TextDataFormat.UnicodeText).ReplaceLineEndings("\n"));
+                var restored = CanvasClipboard.Read()!;
+                Equal(text.ReplaceLineEndings("\n"), restored.Pages[0].Objects.OfType<TextObject>().Single().Text);
+                Equal(32d,restored.Pages[0].Objects.OfType<TextObject>().Single().FontSize);
+                Check(Clipboard.GetImage() is not null);
+            });
+            return failed==0?0:1;
+        }
         if(args.Contains("--clipboard-probe") || args.Contains("--clipboard-read-probe"))
         {
             Run("native clipboard round trip",()=>
@@ -345,6 +366,7 @@ internal static partial class Program
             Throws<InvalidDataException>(()=>CanvasClipboard.Deserialize(CanvasClipboard.Serialize(invalid)));
         });
         RunLifecycleAndInputTests();
+        RunWritingAndRecoveryTests();
         Console.WriteLine($"RESULT: {passed} passed, {failed} failed"); return failed == 0 ? 0 : 1;
     }
     private static Notebook Sample()

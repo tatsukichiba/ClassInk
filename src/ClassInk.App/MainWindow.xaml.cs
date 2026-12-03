@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private readonly Action<string, Exception>? errorReporter;
     private bool capturing;
     private long recoveryRevision = -1;
+    private bool recoveryContainsDraft;
     public MainWindow() : this(null, null, null, true) { }
     internal MainWindow(Func<Task<bool>>? confirmExit, Func<Task>? discardRecovery,
         Action<string, Exception>? errorReporter = null, bool initializeServices = false)
@@ -193,14 +194,21 @@ public partial class MainWindow : Window
         catch (Exception error) { Report("保存に失敗しました。編集内容は画面に残っています", error); return false; }
         finally { ioGate.Release(); }
     }
-    private async Task AutoSaveAsync()
+    internal async Task AutoSaveAsync(string? recoveryPath = null)
     {
-        if (!vm.IsDirty || vm.Revision == recoveryRevision || documentBusy || ioGate.CurrentCount == 0) return;
+        if (isShuttingDown || isClosed || documentBusy || ioGate.CurrentCount == 0) return;
+        var editor = presentation?.EditingSurface ?? Editor;
+        var hasDraft = editor.HasUncommittedChanges;
+        if ((!vm.IsDirty || vm.Revision == recoveryRevision) && !hasDraft && !recoveryContainsDraft) return;
         await ioGate.WaitAsync();
         try
         {
-            FlushActiveEditor(); var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
-            await Task.Run(() => store.SaveAsync(snapshot, SettingsStore.RecoveryPath)); recoveryRevision = revision;
+            var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
+            // Recovery must include inline text without ending input or splitting the editor's Undo history.
+            snapshot.Pages.Single(p => p.Id == vm.CurrentPage!.Id).Objects = editor.GetRecoveryObjects();
+            if (hasDraft) snapshot.ModifiedAt = DateTimeOffset.Now;
+            await Task.Run(() => store.SaveAsync(snapshot, recoveryPath ?? SettingsStore.RecoveryPath));
+            recoveryRevision = revision; recoveryContainsDraft = hasDraft;
             Status.Text = $"復旧用データを自動保存しました · {DateTime.Now:HH:mm:ss}";
         }
         catch (Exception error) { Status.Text = "自動保存に失敗: " + error.Message; }
@@ -209,7 +217,11 @@ public partial class MainWindow : Window
     private async Task ClearRecoveryAsync()
     {
         await ioGate.WaitAsync();
-        try { if (File.Exists(SettingsStore.RecoveryPath)) File.Delete(SettingsStore.RecoveryPath); }
+        try
+        {
+            if (File.Exists(SettingsStore.RecoveryPath)) File.Delete(SettingsStore.RecoveryPath);
+            recoveryRevision = -1; recoveryContainsDraft = false;
+        }
         finally { ioGate.Release(); }
     }
     private async Task<bool> ConfirmSaveAsync()
@@ -337,7 +349,7 @@ public partial class MainWindow : Window
                         : ImportScreen(transfer,previous);
                     Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids);
                     sentToNotebook = true;
-                    annotation?.Close(); ShowNotebook();
+                    annotation?.Close(); ShowNotebook(); Editor.Focus();
                     Status.Text = transfer.Flattened
                         ? "画像を貼り付けました。ドラッグで移動、枠でサイズ変更、「トリミング」で切り取れます。"
                         : "背景画像と注釈を取り込みました。それぞれ選択して編集できます。";
@@ -377,10 +389,10 @@ public partial class MainWindow : Window
         try
         {
             Editor.Flush(); var content=CanvasClipboard.Read();
-            if(content is null) { Status.Text="クリップボードに画像またはClassInkのアイテムがありません。"; return; }
+            if(content is null) { Status.Text="クリップボードに文字・画像・ClassInkのアイテムがありません。"; return; }
             foreach(var bytes in content.Assets.Values) NoteEditor.Decode(bytes);
-            var ids=vm.PasteObjects(content); Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids);
-            Status.Text="貼り付けました。ドラッグで移動・枠でサイズ変更。画像は「トリミング」で切り取れます。";
+            var ids=vm.PasteObjects(content); Editor.Tool=EditorTool.Select; Editor.SelectObjects(ids); Editor.Focus();
+            Status.Text="貼り付けました。ドラッグで移動、文字はダブルクリック/F2で編集、画像はトリミングできます。";
         }
         catch(Exception error) { Report("貼り付けできません",error); }
     }

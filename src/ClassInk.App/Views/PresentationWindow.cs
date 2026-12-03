@@ -43,7 +43,7 @@ public sealed class PresentationWindow : Window
             if (CanvasClipboard.Read() is { } content)
             {
                 foreach (var bytes in content.Assets.Values) NoteEditor.Decode(bytes);
-                var ids = vm.PasteObjects(content); editor.Tool = EditorTool.Select; editor.SelectObjects(ids);
+                var ids = vm.PasteObjects(content); editor.Tool = EditorTool.Select; editor.SelectObjects(ids); editor.Focus();
             }
         });
         editor.AddContextAction("PCを操作", () => DesktopOperationRequested?.Invoke());
@@ -90,6 +90,7 @@ public sealed class PresentationWindow : Window
     }
     private void ToggleBlackout() => shade.Visibility = shade.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
     public void FlushEditor() => editor.Flush();
+    internal NoteEditor EditingSurface => editor;
     private void Move(int delta)
     {
         editor.Flush(); var index = vm.Pages.IndexOf(vm.CurrentPage!) + delta;

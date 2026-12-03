@@ -82,6 +82,17 @@ public sealed class NoteEditor : UserControl
         }
     }
     public bool IsEditingText => textInput is not null;
+    internal bool HasUncommittedChanges
+    {
+        get
+        {
+            if (pendingCommit) return true;
+            if (textInput is null || textDraft is null || textElement is null) return false;
+            if (newText) return !string.IsNullOrWhiteSpace(textInput.Text);
+            return textElement.Tag is TextObject original &&
+                (textInput.Text != original.Text || textDraft.FontSize != original.FontSize || textDraft.Color != original.Color);
+        }
+    }
     public double TextFontSize { get; private set; } = 32;
     public double Zoom => scale.ScaleX;
     public event Action<List<CanvasObject>>? ObjectsChanged;
@@ -246,6 +257,17 @@ public sealed class NoteEditor : UserControl
         Dispatcher.BeginInvoke(() => { pendingCommit = false; if (!loading && page is not null) ObjectsChanged?.Invoke(GetObjects()); });
     }
     public void Flush() { CommitTextEditing(); if (page is not null) ObjectsChanged?.Invoke(GetObjects()); }
+    internal List<CanvasObject> GetRecoveryObjects()
+    {
+        var objects = GetObjects();
+        if (textInput is null || textDraft is null) return objects;
+        var index = objects.FindIndex(o => o.Id == textDraft.Id);
+        if (index < 0) return objects;
+        var draft = ReadTextDraft(); draft.ZIndex = objects[index].ZIndex;
+        if (string.IsNullOrWhiteSpace(draft.Text)) objects.RemoveAt(index);
+        else objects[index] = draft;
+        return objects;
+    }
     public void DeleteSelection()
     {
         if (IsEditingText) return;
@@ -503,12 +525,11 @@ public sealed class NoteEditor : UserControl
             var element = textElement;
             if (commit)
             {
-                textDraft.Text = textInput.Text;
-                textDraft.Height = Math.Max(textDraft.FontSize*1.6, Math.Max(textInput.ActualHeight, textInput.DesiredSize.Height));
+                var draft = ReadTextDraft();
                 Ink.Children.Remove(element);
-                if (!string.IsNullOrWhiteSpace(textDraft.Text))
+                if (!string.IsNullOrWhiteSpace(draft.Text))
                 {
-                    element = CreateElement(textDraft, assets); Ink.Children.Add(element);
+                    element = CreateElement(draft, assets); Ink.Children.Add(element);
                 }
             }
             else if (newText) Ink.Children.Remove(element);
@@ -522,6 +543,12 @@ public sealed class NoteEditor : UserControl
             }
         }
         finally { finishingText = false; }
+    }
+    private TextObject ReadTextDraft()
+    {
+        var draft = ModelJson.Clone(textDraft!); draft.Text = textInput!.Text;
+        draft.Height = Math.Max(draft.Height, Math.Max(draft.FontSize*1.6, Math.Max(textInput.ActualHeight, textInput.DesiredSize.Height)));
+        return draft;
     }
     public void ApplyTextFontSize(double size)
     {
