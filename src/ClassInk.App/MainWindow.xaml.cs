@@ -42,19 +42,23 @@ public partial class MainWindow : Window
     private readonly Action<string, Exception>? errorReporter;
     private readonly Func<Window, string?> chooseSavePath;
     private readonly Func<Notebook, string, Task> saveNotebook;
+    private readonly Func<DisplayInfo, Task<BitmapSource>> captureScreen;
     private bool capturing;
+    private long captureVersion;
     private long recoveryRevision = -1;
     private bool recoveryContainsDraft;
     public MainWindow() : this(null, null, null, true) { }
     internal MainWindow(Func<Task<bool>>? confirmExit, Func<Task>? discardRecovery,
         Action<string, Exception>? errorReporter = null, bool initializeServices = false,
-        Func<Window, string?>? chooseSavePath = null, Func<Notebook, string, Task>? saveNotebook = null)
+        Func<Window, string?>? chooseSavePath = null, Func<Notebook, string, Task>? saveNotebook = null,
+        Func<DisplayInfo, Task<BitmapSource>>? captureScreen = null)
     {
         this.confirmExit = confirmExit ?? ConfirmSaveAsync;
         this.discardRecovery = discardRecovery ?? ClearRecoveryAsync;
         this.errorReporter = errorReporter;
         this.chooseSavePath = chooseSavePath ?? ChooseSavePath;
         this.saveNotebook = saveNotebook ?? store.SaveAsync;
+        this.captureScreen = captureScreen ?? (display => Task.Run(() => DisplayService.Capture(display)));
         InitializeComponent(); DataContext = vm;
         vm.RenderRequested += RenderCurrentPage;
         vm.PageChanging += () => { if (presentation is null) Editor.Flush(); };
@@ -337,33 +341,35 @@ public partial class MainWindow : Window
         catch (Exception error) { Report("画像を追加できません", error); }
     }
     private async void Capture_Click(object sender, RoutedEventArgs e) => await BeginCaptureAsync(false);
-    private async void HotkeyPressed(int index)
+    private async void HotkeyPressed(int index) => await HandleHotkeyAsync(index);
+    internal async Task HandleHotkeyAsync(int index, bool activateNotebook = true)
     {
         if (isShuttingDown || isClosed) return;
         if (desktopSession is not null && index is 0 or 3) { await desktopSession.ResumeAsync(); return; }
-        if (index == 0 || index == 1) await BeginCaptureAsync(index == 1);
-        else if (index == 2) { annotation?.Close(); ShowNotebook(); }
+        if (index == 0 || index == 1) await BeginCaptureAsync(index == 1, activateNotebook);
+        else if (index == 2) ReturnToNotebook(activateNotebook);
         else if (index == 3) Present_Click(this, new());
     }
-    private async Task BeginCaptureAsync(bool immediate)
+    internal async Task BeginCaptureAsync(bool immediate, bool activateNotebook = true)
     {
         if (isShuttingDown || isClosed || capturing || documentBusy || presentation is not null) return;
         if (annotation is not null) { annotation.Activate(); return; }
-        capturing = true; var wasVisible = IsVisible; var previousState = WindowState;
+        capturing = true; var version = ++captureVersion;
+        var wasVisible = IsVisible; var previousState = WindowState;
         var returnWindow = IntPtr.Zero;
         var sentToNotebook = false;
         var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.CaptureDisplay) ?? DisplayService.AtCursor();
         try
         {
             Editor.Flush(); Hide(); await Task.Delay(180);
-            if (isShuttingDown || isClosed) return;
+            if (isShuttingDown || isClosed || version != captureVersion) return;
             returnWindow = DisplayService.GetForegroundWindow();
-            var bitmap = await Task.Run(() => DisplayService.Capture(display));
-            if (isShuttingDown || isClosed) return;
+            var bitmap = await captureScreen(display);
+            if (isShuttingDown || isClosed || version != captureVersion) return;
             if (immediate)
             {
                 vm.ImportCapture(NoteEditor.EncodePng(bitmap), bitmap.PixelWidth, bitmap.PixelHeight, [], true, false);
-                ShowNotebook(); Status.Text = "画面キャプチャを新規ページに取り込みました。";
+                ShowNotebook(activateNotebook); Status.Text = "画面キャプチャを新規ページに取り込みました。";
             }
             else
             {
@@ -373,7 +379,7 @@ public partial class MainWindow : Window
                     captureWindow.CreateDesktopInk(), async target =>
                     {
                         returnWindow = DisplayService.GetForegroundWindow();
-                        var updated = await Task.Run(() => DisplayService.Capture(target));
+                        var updated = await captureScreen(target);
                         if (!isShuttingDown && !isClosed && annotation == captureWindow) captureWindow.UpdateCapture(updated);
                     }, "書き込みへ戻る  Ctrl+Alt+1", returnWindow);
                 annotation.SendRequested += transfer =>
@@ -404,10 +410,32 @@ public partial class MainWindow : Window
                 annotation.Show(); DisplayService.PlaceWindow(annotation, display); annotation.Activate();
             }
         }
-        catch (Exception error) { annotation?.Close(); ShowNotebook(); Report("画面キャプチャに失敗しました", error); }
-        finally { capturing = false; }
+        catch (Exception error)
+        {
+            if (isShuttingDown || isClosed || version != captureVersion) return;
+            annotation?.Close(); ShowNotebook(activateNotebook); Report("画面キャプチャに失敗しました", error);
+        }
+        finally { if (version == captureVersion) capturing = false; }
     }
-    private void ShowNotebook() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
+    internal bool ReturnToNotebook(bool activate = true)
+    {
+        if (isShuttingDown || isClosed) return false;
+        if (documentBusy || presentation is { IsSaving: true })
+        {
+            Status.Text = "処理中です。完了してからノートへ戻ってください。";
+            presentation?.ShowSaveMessage(Status.Text); return false;
+        }
+        var leavingTeaching = capturing || annotation is not null || presentation is not null || desktopSession is not null;
+        // Old capture completions must not import a page or reopen teaching windows after returning.
+        captureVersion++; capturing = false;
+        annotation?.Close(); presentation?.Close();
+        if (annotation is not null || presentation is not null) return false;
+        desktopSession?.Dispose(); desktopSession = null;
+        ShowNotebook(activate);
+        if (activate && leavingTeaching) Editor.Focus();
+        return true;
+    }
+    private void ShowNotebook(bool activate = true) { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; if (activate) Activate(); }
     private Guid[] ImportScreen(CaptureTransfer transfer, HashSet<Guid> previous)
     {
         vm.ImportCapture(transfer.Background,transfer.Width,transfer.Height,transfer.Annotations,transfer.NewPage,transfer.Flattened);
@@ -476,16 +504,23 @@ public partial class MainWindow : Window
     private void BeginDesktopInteraction(Window window, DisplayInfo display, BitmapSource? ink,
         Func<DisplayInfo, Task>? refresh, string resumeLabel, IntPtr previousApplication)
     {
-        if (isShuttingDown || isClosed || desktopSession is not null) return;
-        var session = new DesktopInteractionSession(window,display,ink,refresh,resumeLabel);
-        desktopSession = session;
-        session.Finished += () => { if (desktopSession == session) desktopSession = null; };
+        var session = CreateDesktopInteraction(window,display,ink,refresh,resumeLabel);
+        if (session is null) return;
         try { session.Start(previousApplication); }
         catch(Exception error)
         {
             session.Dispose();
             if (!isShuttingDown && !isClosed) { window.Show(); window.Activate(); Report("PC操作へ切り替えられません",error); }
         }
+    }
+    internal DesktopInteractionSession? CreateDesktopInteraction(Window window, DisplayInfo display, BitmapSource? ink,
+        Func<DisplayInfo, Task>? refresh, string resumeLabel)
+    {
+        if (isShuttingDown || isClosed || desktopSession is not null) return null;
+        var session = new DesktopInteractionSession(window,display,ink,refresh,resumeLabel);
+        desktopSession = session;
+        session.Finished += () => { if (desktopSession == session) desktopSession = null; };
+        return session;
     }
     private async void Settings_Click(object sender, RoutedEventArgs e)
     {

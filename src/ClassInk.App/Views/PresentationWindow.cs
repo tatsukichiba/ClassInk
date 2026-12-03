@@ -148,7 +148,7 @@ public sealed class PresentationWindow : Window
             if (!closed) saveButton.IsEnabled = saveMenuItem.IsEnabled = true;
         }
     }
-    private void ShowSaveMessage(string message)
+    internal void ShowSaveMessage(string message)
     {
         if (closed) return;
         saveMessage.Text = message; saveNotice.Visibility = Visibility.Visible;

@@ -369,6 +369,7 @@ internal static partial class Program
         RunWritingAndRecoveryTests();
         RunFullScreenSaveTests();
         RunRenderBoundaryTests();
+        RunModeSwitchTests();
         Console.WriteLine($"RESULT: {passed} passed, {failed} failed"); return failed == 0 ? 0 : 1;
     }
     private static Notebook Sample()
