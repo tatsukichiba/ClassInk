@@ -44,11 +44,12 @@ public sealed class NoteEditor : UserControl
     private double panX, panY;
     private ShapeObject? drawing;
     private FrameworkElement? preview;
-    private FrameworkElement? movingElement;
+    private List<(FrameworkElement Element, Point Position)>? movingElements;
     private StrokeCollection? movingStrokes;
-    private Point strokePosition;
-    private Point objectStart;
-    private Point objectPosition;
+    private Point selectionDragStart;
+    private Rect selectionDragBounds;
+    private Vector selectionDragOffset;
+    internal bool IsDraggingSelection => movingElements is not null;
     private EditorTool tool;
     public EditorTool Tool
     {
@@ -56,7 +57,7 @@ public sealed class NoteEditor : UserControl
         set
         {
             if (tool == value) return;
-            CommitTextEditing();
+            FinishSelectionDrag(); CommitTextEditing();
             if (value != EditorTool.Region) ClearRegion();
             else Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
             tool = value; UpdateTool(); ToolChanged?.Invoke(value);
@@ -127,7 +128,7 @@ public sealed class NoteEditor : UserControl
         Ink.PreviewMouseLeftButtonDown += OnDrawStart;
         Ink.PreviewMouseMove += OnDrawMove;
         Ink.PreviewMouseLeftButtonUp += OnDrawEnd;
-        Ink.LostMouseCapture += (_, _) => { if (drawing is not null) FinishShape(); if (movingElement is not null) FinishObjectMove(); if (movingStrokes is not null) { movingStrokes=null; QueueCommit(); } if (regionStart.HasValue) FinishRegion(); };
+        Ink.LostMouseCapture += (_, _) => { if (drawing is not null) FinishShape(); FinishSelectionDrag(); if (regionStart.HasValue) FinishRegion(); };
         PreviewMouseDown += OnPanStart; PreviewMouseMove += OnPanMove; PreviewMouseUp += OnPanEnd;
         PreviewMouseWheel += OnWheel;
         PreviewKeyDown += OnEditorKeyDown;
@@ -136,6 +137,7 @@ public sealed class NoteEditor : UserControl
         {
             CommitTextEditing();
             if (Tool != EditorTool.Region) SelectAt(e.GetPosition(Ink));
+            Ink.Focus();
         };
         UpdateTool();
     }
@@ -208,6 +210,7 @@ public sealed class NoteEditor : UserControl
     public void LoadPage(NotebookPage value, IReadOnlyDictionary<string, byte[]> assetData)
     {
         // A history replay replaces the model; it must not commit an obsolete editing draft.
+        EndSelectionDrag(false);
         EndTextEditing(false);
         ClearRegion();
         loading = true;
@@ -335,48 +338,21 @@ public sealed class NoteEditor : UserControl
             regionStart = position; SetRegion(CanvasRegions.FromDrag(position,position,RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)));
             Ink.CaptureMouse(); e.Handled = true; return;
         }
-        if (Tool is EditorTool.Select or EditorTool.Text && e.ClickCount == 2)
-        {
-            var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => el.Tag is TextObject && new Rect(InkCanvas.GetLeft(el), InkCanvas.GetTop(el), el.Width, el.Height).Contains(position));
-            if (element is not null) { BeginTextEditing(element); e.Handled = true; return; }
-        }
         if (Tool == EditorTool.Select)
         {
-            var hitStroke=Ink.Strokes.HitTest(position,8/Zoom).LastOrDefault();
-            if (hitStroke is not null)
+            if (BeginSelectionInteraction(position,Keyboard.Modifiers,e.ClickCount))
             {
-                var bounds=Ink.GetSelectionBounds(); var edge=8/Zoom;
-                if (Ink.GetSelectedStrokes().Contains(hitStroke) && !bounds.IsEmpty &&
-                    (Math.Abs(position.X-bounds.Left)<edge || Math.Abs(position.X-bounds.Right)<edge || Math.Abs(position.Y-bounds.Top)<edge || Math.Abs(position.Y-bounds.Bottom)<edge)) return;
-                Ink.Select(new StrokeCollection {hitStroke}); movingStrokes=Ink.GetSelectedStrokes(); strokePosition=position;
-                Ink.CaptureMouse(); e.Handled=true; return;
+                if (!IsEditingText) Ink.Focus();
+                if (IsDraggingSelection) Ink.CaptureMouse();
+                e.Handled = true;
             }
-            var element = Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => new Rect(InkCanvas.GetLeft(el),InkCanvas.GetTop(el),el.Width,el.Height).Contains(position));
-            if (element is not null)
-            {
-                var bounds = new Rect(InkCanvas.GetLeft(element),InkCanvas.GetTop(element),element.Width,element.Height);
-                var edge = 8/Zoom;
-                var atHandle = Ink.GetSelectedElements().Contains(element) &&
-                    (Math.Abs(position.X-bounds.Left)<edge || Math.Abs(position.X-bounds.Right)<edge || Math.Abs(position.Y-bounds.Top)<edge || Math.Abs(position.Y-bounds.Bottom)<edge);
-                if (!atHandle)
-                {
-                    Ink.Select(new StrokeCollection(), new[] { element });
-                    movingElement = element; objectStart = position; objectPosition = bounds.TopLeft;
-                    Ink.CaptureMouse(); e.Handled = true; return;
-                }
-            }
+            return;
         }
         var hit = Ink.Children.OfType<FrameworkElement>().Reverse().FirstOrDefault(element =>
             new Rect(InkCanvas.GetLeft(element), InkCanvas.GetTop(element), element.Width, element.Height).Contains(position));
-        if (Tool is EditorTool.Select or EditorTool.Text && hit?.Tag is TextObject && (Tool == EditorTool.Text || e.ClickCount == 2))
+        if (Tool == EditorTool.Text && hit?.Tag is TextObject)
         {
             BeginTextEditing(hit); e.Handled = true; return;
-        }
-        if (Tool == EditorTool.Select && hit is not null && !Ink.GetSelectedElements().Contains(hit))
-        {
-            Ink.Select(new StrokeCollection(), new[] { hit });
-            if (hit.Tag is TextObject text) { TextFontSize = text.FontSize; TextStyleChanged?.Invoke(text.FontSize); }
-            e.Handled = true; return;
         }
         if (Tool == EditorTool.Text)
         {
@@ -391,22 +367,14 @@ public sealed class NoteEditor : UserControl
     }
     private void OnDrawMove(object sender, MouseEventArgs e)
     {
-        if (movingStrokes is not null)
+        if (IsDraggingSelection)
         {
-            var current=e.GetPosition(Ink); var delta=current-strokePosition;
-            movingStrokes.Transform(new Matrix(1,0,0,1,delta.X,delta.Y),false); strokePosition=current;
+            MoveSelectionDrag(e.GetPosition(Ink));
             e.Handled=true; return;
         }
         if (regionStart is { } regionOrigin)
         {
             SetRegion(CanvasRegions.FromDrag(regionOrigin,e.GetPosition(Ink),RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)));
-            e.Handled = true; return;
-        }
-        if (movingElement is not null)
-        {
-            var delta = e.GetPosition(Ink)-objectStart;
-            InkCanvas.SetLeft(movingElement,Math.Clamp(objectPosition.X+delta.X,0,Math.Max(0,Surface.Width-movingElement.Width)));
-            InkCanvas.SetTop(movingElement,Math.Clamp(objectPosition.Y+delta.Y,0,Math.Max(0,Surface.Height-movingElement.Height)));
             e.Handled = true; return;
         }
         if (drawing is null || dragStart is not { } start) return;
@@ -423,13 +391,66 @@ public sealed class NoteEditor : UserControl
     }
     private void OnDrawEnd(object sender, MouseButtonEventArgs e)
     {
-        if (movingStrokes is not null) { movingStrokes=null; QueueCommit(); Ink.ReleaseMouseCapture(); e.Handled=true; return; }
+        if (IsDraggingSelection) { FinishSelectionDrag(); e.Handled=true; return; }
         if (regionStart is { } origin) { SetRegion(CanvasRegions.FromDrag(origin,e.GetPosition(Ink),RegionLimit,Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))); FinishRegion(); Ink.ReleaseMouseCapture(); e.Handled = true; return; }
-        if (movingElement is not null) { FinishObjectMove(); Ink.ReleaseMouseCapture(); e.Handled = true; return; }
         if (drawing is null) return; FinishShape(); Ink.ReleaseMouseCapture(); e.Handled = true;
     }
     private void FinishShape() { drawing = null; dragStart = null; preview = null; QueueCommit(); }
-    private void FinishObjectMove() { movingElement = null; QueueCommit(); }
+    internal bool BeginSelectionInteraction(Point position, ModifierKeys modifiers, int clickCount = 1)
+    {
+        if (IsEditingText) return false;
+        FinishSelectionDrag();
+        var selectionHit = Ink.HitTestSelection(position);
+        if (selectionHit is not (InkCanvasSelectionHitResult.None or InkCanvasSelectionHitResult.Selection)) return false;
+        var stroke = Ink.Strokes.HitTest(position,8/Zoom).LastOrDefault();
+        var element = stroke is null ? Ink.Children.OfType<FrameworkElement>().LastOrDefault(el => el != preview &&
+            new Rect(InkCanvas.GetLeft(el),InkCanvas.GetTop(el),el.Width,el.Height).Contains(position)) : null;
+        var additive = modifiers == ModifierKeys.Control || modifiers == ModifierKeys.Shift || modifiers == (ModifierKeys.Control | ModifierKeys.Shift);
+        if (stroke is null && element is null) return additive;
+        var strokes = new StrokeCollection(Ink.GetSelectedStrokes()); var elements = Ink.GetSelectedElements().ToList();
+        var selected = stroke is not null ? strokes.Contains(stroke) : elements.Contains(element!);
+        if (additive)
+        {
+            if (stroke is not null) { if (selected) strokes.Remove(stroke); else strokes.Add(stroke); }
+            else { if (selected) elements.Remove(element!); else elements.Add(element!); }
+            Ink.Select(strokes,elements); return true;
+        }
+        if (clickCount == 2 && modifiers == ModifierKeys.None && element?.Tag is TextObject)
+        {
+            BeginTextEditing(element); return true;
+        }
+        if (!selected) Ink.Select(stroke is null ? new StrokeCollection() : new StrokeCollection { stroke },
+            element is null ? Array.Empty<UIElement>() : new UIElement[] { element });
+        movingElements = Ink.GetSelectedElements().OfType<FrameworkElement>().Select(el => (el,new Point(InkCanvas.GetLeft(el),InkCanvas.GetTop(el)))).ToList();
+        movingStrokes = Ink.GetSelectedStrokes(); selectionDragStart = position; selectionDragBounds = Ink.GetSelectionBounds(); selectionDragOffset = new Vector();
+        return true;
+    }
+    internal void MoveSelectionDrag(Point position)
+    {
+        if (movingElements is null || selectionDragBounds.IsEmpty) return;
+        var requested = position-selectionDragStart;
+        static double Clamp(double offset,double start,double size,double pageSize)
+            => Math.Clamp(offset,Math.Min(-start,pageSize-start-size),Math.Max(-start,pageSize-start-size));
+        var offset = new Vector(Clamp(requested.X,selectionDragBounds.X,selectionDragBounds.Width,Surface.Width),
+            Clamp(requested.Y,selectionDragBounds.Y,selectionDragBounds.Height,Surface.Height));
+        var delta = offset-selectionDragOffset;
+        if (delta.LengthSquared == 0) return;
+        // Apply one bounded translation so mixed selections cannot shear apart at the page edge.
+        foreach (var (element,origin) in movingElements)
+        {
+            InkCanvas.SetLeft(element,origin.X+offset.X); InkCanvas.SetTop(element,origin.Y+offset.Y);
+        }
+        movingStrokes!.Transform(new Matrix(1,0,0,1,delta.X,delta.Y),false); selectionDragOffset = offset;
+    }
+    internal void FinishSelectionDrag()
+        => EndSelectionDrag(true);
+    private void EndSelectionDrag(bool commit)
+    {
+        if (!IsDraggingSelection) return;
+        movingStrokes = null; movingElements = null;
+        if (commit && selectionDragOffset.LengthSquared > 0) QueueCommit();
+        if (Ink.IsMouseCaptured) Ink.ReleaseMouseCapture();
+    }
     private Rect RegionLimit => cropLimit ?? new Rect(0,0,Surface.Width,Surface.Height);
     private void SetRegion(Rect bounds)
     {
