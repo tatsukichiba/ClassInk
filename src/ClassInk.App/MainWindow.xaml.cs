@@ -18,6 +18,8 @@ using Microsoft.Win32;
 
 namespace ClassInk.App;
 
+internal enum NotebookSaveResult { Saved, AdditionalChanges, Cancelled, Failed, Busy }
+
 public partial class MainWindow : Window
 {
     private readonly NotebookViewModel vm = new();
@@ -38,16 +40,21 @@ public partial class MainWindow : Window
     private readonly Func<Task<bool>> confirmExit;
     private readonly Func<Task> discardRecovery;
     private readonly Action<string, Exception>? errorReporter;
+    private readonly Func<Window, string?> chooseSavePath;
+    private readonly Func<Notebook, string, Task> saveNotebook;
     private bool capturing;
     private long recoveryRevision = -1;
     private bool recoveryContainsDraft;
     public MainWindow() : this(null, null, null, true) { }
     internal MainWindow(Func<Task<bool>>? confirmExit, Func<Task>? discardRecovery,
-        Action<string, Exception>? errorReporter = null, bool initializeServices = false)
+        Action<string, Exception>? errorReporter = null, bool initializeServices = false,
+        Func<Window, string?>? chooseSavePath = null, Func<Notebook, string, Task>? saveNotebook = null)
     {
         this.confirmExit = confirmExit ?? ConfirmSaveAsync;
         this.discardRecovery = discardRecovery ?? ClearRecoveryAsync;
         this.errorReporter = errorReporter;
+        this.chooseSavePath = chooseSavePath ?? ChooseSavePath;
+        this.saveNotebook = saveNotebook ?? store.SaveAsync;
         InitializeComponent(); DataContext = vm;
         vm.RenderRequested += RenderCurrentPage;
         vm.PageChanging += () => { if (presentation is null) Editor.Flush(); };
@@ -170,29 +177,51 @@ public partial class MainWindow : Window
     }
     private async void Save_Click(object sender, RoutedEventArgs e)
     {
-        if (documentBusy) return; documentBusy = true;
+        if (documentBusy) return;
+        if (presentation is { IsVisible: true } fullScreen) { await fullScreen.RequestSaveAsync(); return; }
+        documentBusy = true;
         try { await SaveAsync(); } finally { documentBusy = false; }
     }
     private async Task<bool> SaveAsync()
+        => await SaveNotebookAsync(presentation is { IsVisible: true } ? presentation : this,
+            presentation?.EditingSurface ?? Editor) == NotebookSaveResult.Saved;
+
+    private string? ChooseSavePath(Window owner)
     {
-        FlushActiveEditor();
-        var path = vm.FilePath;
-        if (path is null)
-        {
-            var dialog = new SaveFileDialog { Filter = "ClassInk ノート|*.classink", DefaultExt = ".classink", FileName = "講義ノート.classink" };
-            if (dialog.ShowDialog(this) != true) return false; path = dialog.FileName;
-        }
-        await ioGate.WaitAsync();
+        var dialog = new SaveFileDialog { Filter = "ClassInk ノート|*.classink", DefaultExt = ".classink", FileName = "講義ノート.classink" };
+        return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
+    }
+    private async Task<NotebookSaveResult> SaveFromPresentationAsync(PresentationWindow source)
+    {
+        if (isShuttingDown || isClosed || documentBusy) return NotebookSaveResult.Busy;
+        documentBusy = true;
+        try { return await SaveNotebookAsync(source, source.EditingSurface); }
+        finally { documentBusy = false; }
+    }
+    private async Task<NotebookSaveResult> SaveNotebookAsync(Window owner, NoteEditor editor)
+    {
         try
         {
-            var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
-            await Task.Run(() => store.SaveAsync(snapshot, path));
-            vm.FilePath = path; vm.MarkSaved(revision);
-            Status.Text = "保存しました · " + Path.GetFileName(path);
-            return !vm.IsDirty;
+            editor.Flush();
+            var path = vm.FilePath ?? chooseSavePath(owner);
+            if (path is null) { Status.Text = "保存を取り消しました。編集内容は残っています。"; return NotebookSaveResult.Cancelled; }
+            await ioGate.WaitAsync();
+            try
+            {
+                var revision = vm.Revision; var snapshot = ModelJson.Snapshot(vm.Notebook);
+                await Task.Run(() => saveNotebook(snapshot, path));
+                vm.FilePath = path; vm.MarkSaved(revision);
+                if (vm.IsDirty || editor.HasUncommittedChanges)
+                {
+                    Status.Text = "保存しました。保存中の追加編集は未保存です · " + Path.GetFileName(path);
+                    return NotebookSaveResult.AdditionalChanges;
+                }
+                Status.Text = "保存しました · " + Path.GetFileName(path);
+                return NotebookSaveResult.Saved;
+            }
+            finally { ioGate.Release(); }
         }
-        catch (Exception error) { Report("保存に失敗しました。編集内容は画面に残っています", error); return false; }
-        finally { ioGate.Release(); }
+        catch (Exception error) { Report("保存に失敗しました。編集内容は画面に残っています", error, owner); return NotebookSaveResult.Failed; }
     }
     internal async Task AutoSaveAsync(string? recoveryPath = null)
     {
@@ -420,18 +449,23 @@ public partial class MainWindow : Window
         if (presentation is not null) { presentation.Close(); return; }
         try
         {
-            Editor.Flush(); var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.PresentationDisplay) ?? DisplayService.AtCursor();
-            presentation = new PresentationWindow(vm);
-            var fullScreen = presentation;
-            fullScreen.DesktopOperationRequested += () => BeginDesktopInteraction(fullScreen,display,null,null,"ノート全画面へ戻る  Ctrl+Alt+4",IntPtr.Zero);
-            presentation.Closed += (_, _) =>
-            {
-                presentation = null; desktopSession?.Dispose(); desktopSession = null;
-                if (!isShuttingDown && !isClosed) RenderCurrentPage();
-            };
-            presentation.Show(); DisplayService.PlaceWindow(presentation, display); presentation.Activate();
+            var display = DisplayService.GetDisplays().FirstOrDefault(d => d.DeviceName == settings.PresentationDisplay) ?? DisplayService.AtCursor();
+            var fullScreen = CreatePresentationWindow(display);
+            fullScreen.Show(); DisplayService.PlaceWindow(fullScreen, display); fullScreen.Activate();
         }
         catch (Exception error) { presentation?.Close(); Report("投影を開始できません", error); }
+    }
+    internal PresentationWindow CreatePresentationWindow(DisplayInfo display)
+    {
+        Editor.Flush(); var fullScreen = new PresentationWindow(vm); presentation = fullScreen;
+        fullScreen.SetSaveHandler(() => SaveFromPresentationAsync(fullScreen));
+        fullScreen.DesktopOperationRequested += () => BeginDesktopInteraction(fullScreen,display,null,null,"ノート全画面へ戻る  Ctrl+Alt+4",IntPtr.Zero);
+        fullScreen.Closed += (_, _) =>
+        {
+            presentation = null; desktopSession?.Dispose(); desktopSession = null;
+            if (!isShuttingDown && !isClosed) RenderCurrentPage();
+        };
+        return fullScreen;
     }
     private void BeginDesktopInteraction(Window window, DisplayInfo display, BitmapSource? ink,
         Func<DisplayInfo, Task>? refresh, string resumeLabel, IntPtr previousApplication)
@@ -511,11 +545,11 @@ public partial class MainWindow : Window
             foreach (var descendant in Descendants<T>(child)) yield return descendant;
         }
     }
-    private void Report(string operation, Exception error)
+    private void Report(string operation, Exception error, Window? owner = null)
     {
         if (errorReporter is not null) { errorReporter(operation, error); return; }
         if (isClosed) return;
         Status.Text = operation + ": " + error.Message;
-        MessageBox.Show(this, operation + "\n\n" + error.Message, "ClassInk", MessageBoxButton.OK, MessageBoxImage.Warning);
+        MessageBox.Show(owner is { IsVisible: true } ? owner : this, operation + "\n\n" + error.Message, "ClassInk", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 }
