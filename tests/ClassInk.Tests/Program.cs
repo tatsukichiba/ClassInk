@@ -67,6 +67,8 @@ internal static partial class Program
             application.Resources = (ResourceDictionary)System.Windows.Markup.XamlReader.Parse(resources.ToString());
             return application.Run(new InteractionPreviewWindow(Sample()));
         }
+        if (!args.Contains("--isolated-test")) return TestDesktop.RunIsolated();
+        TestDesktop.Enter(args);
         Directory.CreateDirectory(Output);
         Run("polymorphic object round trip and pressure", () =>
         {
@@ -366,6 +368,7 @@ internal static partial class Program
             Throws<InvalidDataException>(()=>CanvasClipboard.Deserialize(CanvasClipboard.Serialize(invalid)));
         });
         RunLifecycleAndInputTests();
+        RunInputIsolationTests();
         RunWritingAndRecoveryTests();
         RunFullScreenSaveTests();
         RunRenderBoundaryTests();

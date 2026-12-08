@@ -10,6 +10,12 @@
 | ClassInk.App | WPF View、NotebookViewModel、入力と表示を扱うNoteEditor |
 | ClassInk.Tests | 外部パッケージなしのテストランナーと、ユーザーデータから独立した操作検証画面 |
 
+## 自動試験の入力環境
+
+通常試験はTestDesktopが一意な非表示デスクトップを作り、CreateProcessのSTARTUPINFO.lpDesktopで同じテスト実行ファイルを子プロセスとして起動します。STAの初期化がMainより前に補助ウィンドウを作る場合があり、同一スレッドでの後からの切替はエラー170となったため、起動時に割り当てます。[Windowsのデスクトップ割当規則](https://learn.microsoft.com/en-us/windows/win32/winstation/thread-connection-to-a-desktop)に従い、SwitchDesktopは呼びません。子プロセスは割り当て先を確認してから試験し、親は終了コードを引き継ぎ、終了後にデスクトップを解放します。作成・起動・解放に失敗した場合もエラーとし、通常画面での実行へフォールバックしません。
+
+SendKeyはTestKeyboardStateで試験スレッドのキー状態を指定し、イベント処理の例外時にも復元します。[SetKeyboardState](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate)は呼出スレッドの状態表にだけ作用し、実デスクトップへのキー送信は行いません。アプリ本体の入力処理は変更しません。手動プレビューとOSクリップボード試験は親プロセスの元のデスクトップで実行します。
+
 ## 編集の境界
 
 NoteEditorはWPF InkCanvasで描画と選択を処理し、編集結果をCanvasObjectへ変換します。NotebookViewModelがオブジェクトの差分を履歴コマンドとして保持します。履歴は最大100件、推定64MiBを目安に制限します。単一の大きな編集は1件を保持します。画像バイト列は履歴へ複製しません。

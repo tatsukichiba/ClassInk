@@ -256,8 +256,12 @@ internal static partial class Program
         Dispatcher.PushFrame(frame);
     }
     private static MenuItem Menu(NoteEditor editor, string header) => editor.Ink.ContextMenu.Items.OfType<MenuItem>().Single(item => (string)item.Header == header);
-    private static void SendKey(Window window, Key key) => window.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
-        PresentationSource.FromVisual(window)!, 0, key) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+    private static void SendKey(Window window, Key key, ModifierKeys modifiers = ModifierKeys.None)
+    {
+        using var state = new TestKeyboardState(modifiers);
+        window.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
+            PresentationSource.FromVisual(window)!, 0, key) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+    }
     private static IEnumerable<T> FindAll<T>(DependencyObject parent) where T : DependencyObject
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)

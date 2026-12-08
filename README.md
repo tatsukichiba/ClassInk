@@ -103,6 +103,8 @@ dotnet run --project src/ClassInk.App -c Release --no-build
 dotnet run --project tests/ClassInk.Tests -c Release
 ```
 
+通常試験は専用の非表示Windowsデスクトップに子プロセスを起動して実行します。普段の操作画面は切り替えず、キー入力やフォーカスが試験へ混ざるのを防ぎます。試験用キーイベントは修飾キーを明示し、終了後に元の状態を戻します。子プロセスの失敗は終了コードに反映し、分離環境を作成できない場合もエラーで停止します。
+
 独立した操作検証画面を開く場合:
 
 ```powershell
