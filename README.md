@@ -2,7 +2,7 @@
 
 Windows 11 / C# / .NET 10 / WPFで開発中の講義用アプリです。PC画面の拡大・注釈と、文字・手書き・画像を編集できるノートをつなぎます。ローカルで動作し、実行時の通信・アカウント登録・管理者権限は不要です。
 
-ソース管理: [tatsukichiba/ClassInk](https://github.com/tatsukichiba/ClassInk)（非公開）。mainへのpushとPull RequestでWindowsビルド・テストを実行します。ノートとローカル生成物はGitへ含めません。
+ソース管理: [tatsukichiba/ClassInk](https://github.com/tatsukichiba/ClassInk)。mainへのpushとPull RequestでWindowsビルド・テストを実行します。ノートとローカル生成物はGitへ含めません。
 
 ## 起動
 
