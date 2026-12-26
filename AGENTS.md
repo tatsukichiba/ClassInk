@@ -1,3 +1,8 @@
+<!-- repository-workspace-20261227 -->
+現在の編集場所・基準ブランチ・公開済み／未公開の区別は [docs/WORKSPACE.md](docs/WORKSPACE.md) を先に読む。
+2026-12-27の整理は管理情報とローカル配置だけを変更し、本番・Release・決済・Secrets・端末は変更していない。
+<!-- /repository-workspace-20261227 -->
+
 # ClassInk 開発指針
 
 - 関連コード・設計を読んでから、目的に必要な最小差分で変更する。
