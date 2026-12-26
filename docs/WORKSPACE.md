@@ -5,7 +5,7 @@
 - この編集元: `D:\2file\projects\tools\ClassInk`
 - ソースの基準: `origin/main` / `1fb615fe5e1c20f068c9c532c6778c69c1547ca0`
 - 整理ブランチ: `work/repository-organization-20261227`
-- 新規cloneの復元ブランチ: `main`
+- 新規cloneの復元ブランチ: `work/repository-organization-20261227`
 - GitHub既定ブランチ: `main`
 
 GitHub公開ソース。講義用Windowsアプリ。
